@@ -1,0 +1,904 @@
+//! Integration & security tests for `oms-tool-desktop`
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2 Ambient Authority Audit, §7 Phase 3).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use oms_confinement::{probe_confinement_support, spawn_confined, ConfinementPolicy};
+use oms_contracts::{
+    ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContractSlot, LogicalCallId,
+    ModuleManifest, ModuleTransport, ResourceHandleId, SchedulingClass, SessionId, ToolInvocation,
+    TrustClass, TurnId,
+};
+use oms_sdk::{
+    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext,
+};
+use oms_tool_desktop::{
+    classify_desktop_invocation, compute_ax_delta, hold_keys, is_read_only_call_chain,
+    module_manifest_toml, parse_and_validate_keychord, parse_key, physical_key, AxRole,
+    CallChainStep, CoordinateTransform, DesktopActRequest, DesktopError, DesktopSupervisor,
+    DesktopTool, ExpectCondition, GestureSpec, KeyDirection, KeyName, KeychordPolicy, Modifiers,
+    MouseButton, PadKey, PhysicalKey, VirtualLinuxDesktopBackend,
+    COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH,
+    DESKTOP_ACT_CAPABILITY_HANDLE, DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_CAPABILITY_HANDLE,
+    DESKTOP_OBSERVE_TOOL_ID, DESKTOP_TOOL_ID, MODULE_ID,
+};
+use oms_wire::{WireDeadlines, WireLimits};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct NoopHostProxy;
+
+#[async_trait]
+impl HostCapProxy for NoopHostProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in desktop test".into()))
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in desktop test".into()))
+    }
+}
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(NoopHostProxy),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+    }
+}
+
+fn make_invocation(
+    call_id: u64,
+    tool_id: &str,
+    args: Value,
+    granted_capabilities: Vec<CapabilitySpec>,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities,
+    }
+}
+
+fn cap_handle(handle: &str) -> CapabilitySpec {
+    CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![ResourceHandleId::new(handle).expect("valid handle")],
+        allow_network: false,
+    }
+}
+
+#[test]
+fn manifest_validates_against_oms_contracts_schema() {
+    let manifest =
+        ModuleManifest::from_toml_str(module_manifest_toml()).expect("oms-module.toml must parse");
+    assert_eq!(manifest.module_id.as_str(), MODULE_ID);
+    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
+    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
+    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
+}
+
+#[test]
+fn compute_ax_delta_detects_modal_dialog_focus_shift_and_text_edit_omitting_unchanged() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+
+    // 1. Seed initial window AX tree (6 nodes: e1 window, e2 toolbar, e3 button, e4 button, e5 focused textfield, e6 status)
+    let prev_tree = supervisor.ax_tree("win-editor").expect("initial ax_tree");
+    let first_ver = supervisor
+        .observe_ax_delta("win-editor", None)
+        .expect("seed baseline");
+    assert_eq!(first_ver.delta.added.len(), 6);
+
+    // 2. Edit text field `e5` ("fn main" -> "struct DesktopSupervisor") AND press "Open Settings" (`e4`)
+    // which opens modal dialog `dlg-settings` and shifts focus from `e5` to `dlg-theme-input`!
+    supervisor
+        .act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "e5".to_owned(),
+                type_text: None,
+                set_value: Some("struct DesktopSupervisor".to_owned()),
+                dry_run: false,
+                expect: None,
+            },
+            None,
+        )
+        .expect("edit e5");
+
+    supervisor
+        .act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "Open Settings".to_owned(),
+                type_text: None,
+                set_value: None,
+                dry_run: false,
+                expect: Some(ExpectCondition::RolePresent {
+                    role: AxRole::ModalDialog,
+                }),
+            },
+            None,
+        )
+        .expect("open settings modal");
+
+    let curr_tree = supervisor.ax_tree("win-editor").expect("updated ax_tree");
+    let delta = compute_ax_delta(&prev_tree, &curr_tree);
+
+    // Newly opened modal dialog + its 2 children detected in `added`
+    let added_refs: Vec<&str> = delta.added.iter().map(|n| n.ax_ref.as_str()).collect();
+    assert_eq!(
+        added_refs,
+        vec!["dlg-settings", "dlg-theme-input", "dlg-save-btn"]
+    );
+
+    // Focus shift from `e5` -> `dlg-theme-input` captured explicitly
+    let fc = delta.focus_change.as_ref().expect("focus must have shifted");
+    assert_eq!(fc.previous_focused_ref.as_deref(), Some("e5"));
+    assert_eq!(fc.current_focused_ref.as_deref(), Some("dlg-theme-input"));
+
+    // Text-field edit on `e5` recorded in `changed` with `value_changed == true`
+    let e5_change = delta
+        .changed
+        .iter()
+        .find(|c| c.ax_ref == "e5")
+        .expect("e5 value/focus edit must appear in changed");
+    assert!(e5_change.value_changed);
+    assert!(e5_change.focus_changed);
+    assert_eq!(
+        e5_change.current.value.as_deref(),
+        Some("struct DesktopSupervisor")
+    );
+
+    // Untouched toolbar subtree (`e2`, `e3`, `e4`) and status (`e6`) MUST be omitted from `changed`/`added`/`removed`!
+    for untouched in ["e2", "e3", "e4", "e6"] {
+        assert!(
+            !delta.changed.iter().any(|c| c.ax_ref == untouched),
+            "unchanged node `{untouched}` must be omitted from delta.changed"
+        );
+    }
+    assert_eq!(
+        delta.unchanged_count, 4,
+        "e2, e3, e4, e6 must be omitted as unchanged"
+    );
+
+    // Verify stateful `AxDeltaTracker` matches and then detects dialog removal!
+    let second_ver = supervisor
+        .observe_ax_delta("win-editor", Some(&first_ver.generation))
+        .expect("incremental observe_ax_delta");
+    assert_eq!(second_ver.delta.added.len(), 3);
+    assert_eq!(second_ver.delta.unchanged_count, 4);
+
+    supervisor
+        .backend_mut()
+        .close_dialog("win-editor", "dlg-settings", Some("e5"));
+    let third_ver = supervisor
+        .observe_ax_delta("win-editor", Some(&second_ver.generation))
+        .expect("post-close delta");
+    assert_eq!(
+        third_ver.delta.removed,
+        vec!["dlg-settings", "dlg-theme-input", "dlg-save-btn"]
+    );
+}
+
+#[test]
+fn bidirectional_coordinate_safe_scaling_2560x1440_to_1280x720_roundtrips_pointer_accurately() {
+    // 1. 2560x1440 (16:9 QHD) -> exact 1280x720 inside 1280x896 box
+    let transform =
+        CoordinateTransform::from_native_resolution(2560, 1440).expect("2560x1440 transform");
+    assert_eq!(transform.model_width, 1280);
+    assert_eq!(transform.model_height, 720);
+    assert!(transform.is_coordinate_safe());
+    assert!(transform.model_width <= COORDINATE_SAFE_MAX_CAPTURE_WIDTH);
+    assert!(transform.model_height <= COORDINATE_SAFE_MAX_CAPTURE_HEIGHT);
+
+    for (nx, ny) in [
+        (0.0, 0.0),
+        (1280.0, 720.0),
+        (2000.0, 1080.0),
+        (2558.0, 1438.0),
+    ] {
+        let (mx, my) = transform
+            .display_to_model_point(nx, ny)
+            .expect("display_to_model_point");
+        let mapped = transform
+            .model_to_display_point(mx, my)
+            .expect("model_to_display_point");
+        assert!(
+            (mapped.native_pixel_x - nx).abs() < 1e-9,
+            "nx mismatch: {} vs {nx}",
+            mapped.native_pixel_x
+        );
+        assert!(
+            (mapped.native_pixel_y - ny).abs() < 1e-9,
+            "ny mismatch: {} vs {ny}",
+            mapped.native_pixel_y
+        );
+    }
+
+    // 2. 3840x2160 (4K UHD) -> 1280x720 and 1920x1440 (4:3) -> 1195x896 inside 1280x896 box
+    let uhd = CoordinateTransform::from_native_resolution(3840, 2160).expect("4K transform");
+    assert_eq!((uhd.model_width, uhd.model_height), (1280, 720));
+
+    let four_three =
+        CoordinateTransform::from_native_resolution(1920, 1440).expect("4:3 transform");
+    assert_eq!((four_three.model_width, four_three.model_height), (1195, 896));
+    assert!(four_three.is_coordinate_safe());
+
+    // Out-of-bounds model coordinates fail closed
+    assert!(matches!(
+        transform.model_to_display_point(1280.0, 300.0),
+        Err(DesktopError::InvalidCoordinate { .. })
+    ));
+    assert!(matches!(
+        transform.model_to_display_point(-1.0, 10.0),
+        Err(DesktopError::InvalidCoordinate { .. })
+    ));
+
+    // 3. End-to-end capture + pointer click on VirtualLinuxDesktopBackend (2560x1440 @ 2.0x DPI)
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    let shot = supervisor.capture_frame(None).expect("capture_frame");
+    assert_eq!((shot.native_width, shot.native_height), (2560, 1440));
+    assert_eq!((shot.model_width, shot.model_height), (1280, 720));
+    assert!(shot.coordinate_safe);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&shot.png_base64)
+        .expect("valid base64 PNG");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Click at model pixel (640, 360) -> lands on exact native physical pixel (1280, 720) & logical (640, 360)
+    let receipt = supervisor
+        .gesture(
+            Some("win-editor"),
+            GestureSpec::Click {
+                x: 640.0,
+                y: 360.0,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            None,
+        )
+        .expect("gesture click");
+    assert_eq!(receipt.mapped_start.native_pixel_x, 1280.0);
+    assert_eq!(receipt.mapped_start.native_pixel_y, 720.0);
+    assert_eq!(receipt.mapped_start.logical_x, 640.0);
+    assert_eq!(receipt.mapped_start.logical_y, 360.0);
+    assert_eq!(supervisor.backend().last_pointer_native(), (1280, 720));
+
+    // Also verify double_click, drag, and scroll gestures map coordinates accurately
+    let drag_receipt = supervisor
+        .gesture(
+            Some("win-editor"),
+            GestureSpec::Drag {
+                from_x: 100.0,
+                from_y: 200.0,
+                to_x: 400.0,
+                to_y: 500.0,
+                button: MouseButton::Left,
+            },
+            None,
+        )
+        .expect("drag gesture");
+    assert_eq!(drag_receipt.mapped_start.native_pixel_x, 200.0);
+    assert_eq!(drag_receipt.mapped_start.native_pixel_y, 400.0);
+    assert_eq!(
+        drag_receipt.mapped_end.unwrap().native_pixel_x,
+        800.0
+    );
+    assert_eq!(
+        drag_receipt.mapped_end.unwrap().native_pixel_y,
+        1000.0
+    );
+    assert_eq!(supervisor.backend().last_pointer_native(), (800, 1000));
+
+    supervisor
+        .gesture(
+            Some("win-editor"),
+            GestureSpec::DoubleClick {
+                x: 300.0,
+                y: 150.0,
+                button: MouseButton::Left,
+            },
+            None,
+        )
+        .expect("double_click gesture");
+    supervisor
+        .gesture(
+            Some("win-editor"),
+            GestureSpec::Scroll {
+                x: 300.0,
+                y: 150.0,
+                delta_x: 0,
+                delta_y: -3,
+            },
+            None,
+        )
+        .expect("scroll gesture");
+}
+
+#[test]
+fn secure_input_and_focused_password_text_blocks_keys_paste_type_and_unredacted_capture_fail_closed() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+
+    // Case 1: Focused `AxRole::PasswordText` node (polkit authentication dialog)
+    supervisor
+        .backend_mut()
+        .open_password_dialog("win-editor");
+
+    assert!(matches!(
+        supervisor.keys(Some("win-editor"), "Return", None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert!(matches!(
+        supervisor.type_text(Some("win-editor"), "my-sudo-pass", None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert!(matches!(
+        supervisor.paste(Some("win-editor"), "pasted-secret", None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert!(matches!(
+        supervisor.act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "pwd-input".to_owned(),
+                type_text: Some("inject".to_owned()),
+                set_value: None,
+                dry_run: false,
+                expect: None,
+            },
+            None,
+        ),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert!(
+        matches!(
+            supervisor.capture_frame(None),
+            Err(DesktopError::SecureInputBlocked { .. })
+        ),
+        "unredacted screenshot capture MUST fail closed while PasswordText is focused"
+    );
+    assert!(
+        supervisor.backend().recorded_events().is_empty(),
+        "ZERO key/type/paste events may reach backend during secure-input freeze"
+    );
+
+    // Explicit redacted capture scrubs pixels and sets `redacted = true`
+    let redacted_shot = supervisor
+        .capture_frame_redacted(None)
+        .expect("redacted capture allowed");
+    assert!(redacted_shot.redacted);
+
+    // Case 2: Close password dialog, enable OS-level `secure_input_active()` (e.g. `sudo` in terminal)
+    supervisor
+        .backend_mut()
+        .close_dialog("win-editor", "pwd-dlg", Some("e5"));
+    supervisor
+        .backend_mut()
+        .set_secure_input(true, Some("sudo"));
+
+    assert!(matches!(
+        supervisor.keys(None, "Ctrl+C", None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert!(matches!(
+        supervisor.paste(None, "token", None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert!(matches!(
+        supervisor.capture_frame(None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+
+    // Clearing secure input restores normal operation
+    supervisor.backend_mut().set_secure_input(false, None);
+    supervisor
+        .keys(Some("win-editor"), "Ctrl+Shift+P", None)
+        .expect("keys succeed once secure input is cleared");
+}
+
+#[test]
+fn user_takeover_fences_out_agent_mutations_until_released_by_new_owner_epoch() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    assert_eq!(supervisor.owner_epoch(), 1);
+    assert!(!supervisor.is_user_takeover_active());
+
+    // Trigger user takeover at epoch 1!
+    let frozen_at = supervisor.trigger_user_takeover();
+    assert_eq!(frozen_at, 1);
+    assert!(supervisor.is_user_takeover_active());
+
+    // Every mutating operation immediately aborts with `UserTakeoverActive`!
+    assert!(matches!(
+        supervisor.gesture(
+            Some("win-editor"),
+            GestureSpec::Move { x: 100.0, y: 100.0 },
+            Some(1),
+        ),
+        Err(DesktopError::UserTakeoverActive {
+            takeover_epoch: 1,
+            requested_epoch: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        supervisor.act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "e3".to_owned(),
+                type_text: None,
+                set_value: None,
+                dry_run: false,
+                expect: None,
+            },
+            Some(1),
+        ),
+        Err(DesktopError::UserTakeoverActive { .. })
+    ));
+    assert!(matches!(
+        supervisor.keys(Some("win-editor"), "Return", Some(1)),
+        Err(DesktopError::UserTakeoverActive { .. })
+    ));
+
+    // Read-only `observe` remains strictly separated and reports `user_takeover_active == true`
+    let obs = supervisor
+        .observe(Some("win-editor"), None, false)
+        .expect("read-only observe permitted during user takeover");
+    assert!(obs.user_takeover_active);
+
+    // Releasing with non-increasing epoch `1` is rejected (`StaleOwnerLease`)
+    assert!(matches!(
+        supervisor.release_user_takeover(1),
+        Err(DesktopError::StaleOwnerLease { .. })
+    ));
+
+    // Release takeover under strictly newer owner epoch `2`
+    let new_epoch = supervisor
+        .release_user_takeover(2)
+        .expect("release with epoch 2");
+    assert_eq!(new_epoch, 2);
+    assert!(!supervisor.is_user_takeover_active());
+
+    // Stale turn call carrying old epoch `1` is STILL fenced out!
+    assert!(matches!(
+        supervisor.keys(Some("win-editor"), "Return", Some(1)),
+        Err(DesktopError::StaleOwnerLease {
+            expected_epoch: 2,
+            actual_epoch: 1
+        })
+    ));
+
+    // Fresh turn call at epoch `2` succeeds!
+    supervisor
+        .keys(Some("win-editor"), "Return", Some(2))
+        .expect("epoch 2 mutation succeeds");
+}
+
+#[test]
+fn keychord_engine_validates_chords_typo_hints_and_blocks_alt_f4() {
+    let ok = parse_and_validate_keychord("Ctrl+Shift+P", KeychordPolicy::default())
+        .expect("Ctrl+Shift+P valid");
+    assert!(ok.modifiers.ctrl && ok.modifiers.shift && !ok.modifiers.alt);
+    assert_eq!(
+        ok.keys,
+        vec![KeyName::Ctrl, KeyName::Shift, KeyName::Char('p')]
+    );
+
+    assert_eq!(parse_key("Return").unwrap(), KeyName::Enter);
+    assert_eq!(
+        physical_key("KP_Enter").unwrap(),
+        PhysicalKey::Pad(PadKey::Enter)
+    );
+    assert_eq!(
+        physical_key("Right-Control").unwrap(),
+        PhysicalKey::Side(KeyName::Ctrl, true)
+    );
+
+    // Helpful close-match typo hints
+    let err_msg = parse_key("cmdd").unwrap_err().to_string();
+    assert!(err_msg.contains("`cmd`"), "got: {err_msg}");
+    let plus_msg = parse_key("plus").unwrap_err().to_string();
+    assert!(plus_msg.contains("shift+equal"), "got: {plus_msg}");
+
+    // Destructive chords blocked fail-closed by default
+    for dangerous in ["Alt+F4", "Meta+Q", "Ctrl+Alt+Delete", "Ctrl+Alt+F2"] {
+        assert!(
+            matches!(
+                parse_and_validate_keychord(dangerous, KeychordPolicy::default()),
+                Err(DesktopError::DangerousKeychordBlocked { .. })
+            ),
+            "`{dangerous}` must be guarded by default KeychordPolicy"
+        );
+    }
+
+    // `hold_keys` releases pressed modifiers in reverse order even if operation fails
+    let mut trace = Vec::new();
+    let res: Result<(), &str> = hold_keys(
+        &mut trace,
+        [KeyName::Ctrl, KeyName::Shift],
+        |t, k, d| {
+            t.push((k, d));
+            Ok(())
+        },
+        |_| Err("boom"),
+        Result::and,
+    );
+    assert_eq!(res, Err("boom"));
+    assert_eq!(
+        trace,
+        vec![
+            (KeyName::Ctrl, KeyDirection::Press),
+            (KeyName::Shift, KeyDirection::Press),
+            (KeyName::Shift, KeyDirection::Release),
+            (KeyName::Ctrl, KeyDirection::Release),
+        ]
+    );
+}
+
+#[test]
+fn targeted_act_verifies_expect_post_condition_and_fails_on_unmet_expect() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+
+    // Pressing `Run Checks` (`e3`) updates status `e6` to `"Checks Passed"` -> `expect` succeeds!
+    let ok = supervisor
+        .act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "Run Checks".to_owned(),
+                type_text: None,
+                set_value: None,
+                dry_run: false,
+                expect: Some(ExpectCondition::TextContains {
+                    substring: "Checks Passed".to_owned(),
+                }),
+            },
+            None,
+        )
+        .expect("act + satisfied expect must succeed");
+    assert_eq!(ok.resolved_ref, "e3");
+    assert!(ok.expect_verified);
+
+    // Unmet `expect` fails with `ExpectConditionFailed`
+    let failed = supervisor
+        .act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "e3".to_owned(),
+                type_text: None,
+                set_value: None,
+                dry_run: false,
+                expect: Some(ExpectCondition::TextContains {
+                    substring: "Deployment Complete".to_owned(),
+                }),
+            },
+            None,
+        )
+        .expect_err("unmet expect must return error");
+    assert!(matches!(failed, DesktopError::ExpectConditionFailed { .. }));
+}
+
+#[tokio::test]
+async fn read_only_call_chain_vs_mutating_act_capability_gating() {
+    // 1. Direct `is_read_only_call_chain` classification
+    assert!(
+        is_read_only_call_chain(&[CallChainStep {
+            method: "windows".to_owned(),
+            args: vec![]
+        }])
+        .unwrap()
+    );
+    assert!(
+        is_read_only_call_chain(&[
+            CallChainStep {
+                method: "window".to_owned(),
+                args: vec![json!("win-editor")]
+            },
+            CallChainStep {
+                method: "axDelta".to_owned(),
+                args: vec![]
+            }
+        ])
+        .unwrap()
+    );
+    assert!(
+        !is_read_only_call_chain(&[
+            CallChainStep {
+                method: "window".to_owned(),
+                args: vec![json!("win-editor")]
+            },
+            CallChainStep {
+                method: "click".to_owned(),
+                args: vec![json!(100.0), json!(100.0)]
+            }
+        ])
+        .unwrap()
+    );
+    assert!(
+        !is_read_only_call_chain(&[
+            CallChainStep {
+                method: "ref".to_owned(),
+                args: vec![json!("e5")]
+            },
+            CallChainStep {
+                method: "setValue".to_owned(),
+                args: vec![json!("updated")]
+            }
+        ])
+        .unwrap()
+    );
+
+    // Verify `classify_desktop_invocation` separates `SchedulingClass::Read` vs `SchedulingClass::Exec` + `ApprovalSeverity::Critical`
+    let read_auth = classify_desktop_invocation(&json!({
+        "action": "call",
+        "chain": [
+            { "method": "window", "args": ["win-editor"] },
+            { "method": "observe", "args": [] }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(read_auth.scheduling_class, SchedulingClass::Read);
+    assert!(read_auth.is_read_only);
+
+    let exec_auth = classify_desktop_invocation(&json!({
+        "action": "act",
+        "window_id": "win-editor",
+        "target": "e3"
+    }))
+    .unwrap();
+    assert_eq!(exec_auth.scheduling_class, SchedulingClass::Exec);
+    assert_eq!(exec_auth.approval_severity, ApprovalSeverity::Critical);
+    assert!(!exec_auth.is_read_only);
+
+    // 2. Execute through `DesktopTool` with ONLY `desktop-observe` capability!
+    let tool = DesktopTool::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    let observe_only_grants = vec![cap_handle(DESKTOP_OBSERVE_CAPABILITY_HANDLE)];
+
+    let obs_out = tool
+        .execute(
+            make_invocation(
+                1,
+                DESKTOP_TOOL_ID,
+                json!({
+                    "action": "call",
+                    "chain": [
+                        { "method": "window", "args": ["win-editor"] },
+                        { "method": "observe", "args": [] }
+                    ]
+                }),
+                observe_only_grants.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("read-only observe call chain must succeed with desktop-observe grant");
+    assert!(!obs_out.is_error);
+    assert_eq!(obs_out.details_json["screenshot"]["model_width"], 1280);
+    assert_eq!(obs_out.details_json["screenshot"]["model_height"], 720);
+
+    // Mutating `act` and mutating `call` chain MUST be denied fail-closed when caller lacks `desktop-act`!
+    let denied_act = tool
+        .execute(
+            make_invocation(
+                2,
+                DESKTOP_TOOL_ID,
+                json!({
+                    "action": "act",
+                    "window_id": "win-editor",
+                    "target": "e3"
+                }),
+                observe_only_grants.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("mutating act without desktop-act must fail closed");
+    assert!(matches!(denied_act, SdkError::CapabilityDenied(_)));
+
+    let denied_call = tool
+        .execute(
+            make_invocation(
+                3,
+                DESKTOP_TOOL_ID,
+                json!({
+                    "action": "call",
+                    "chain": [
+                        { "method": "window", "args": ["win-editor"] },
+                        { "method": "click", "args": [200.0, 200.0] }
+                    ]
+                }),
+                observe_only_grants,
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("mutating call chain without desktop-act must fail closed");
+    assert!(matches!(denied_call, SdkError::CapabilityDenied(_)));
+}
+
+#[test]
+fn instance_isolation_zero_ambient_singletons_across_supervisors() {
+    let mut sup_a = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    let mut sup_b = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+
+    sup_a.trigger_user_takeover();
+    sup_a.backend_mut().set_secure_input(true, Some("polkit"));
+
+    // Supervisor B shares zero global state with Supervisor A (§6.2)
+    assert!(!sup_b.is_user_takeover_active());
+    sup_b
+        .keys(Some("win-editor"), "Ctrl+Shift+P", None)
+        .expect("sup_b unaffected by sup_a takeover or secure input");
+    sup_b
+        .capture_frame(None)
+        .expect("sup_b capture unaffected by sup_a secure input");
+}
+
+#[tokio::test]
+async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-desktop"));
+    let args = ["--connection-epoch", "5"];
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-desktop-test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    // Spawn inside strict zero-network, zero-subprocess Linux Landlock + seccomp-BPF OS confinement!
+    let mut confined_child = if probe_confinement_support().is_ok() {
+        let policy = ConfinementPolicy::new(&bin, "oms-tool-desktop-rpc-test")
+            .with_allow_network(false)
+            .with_allow_subprocess(false);
+        Some(spawn_confined(&policy, args).expect("spawn confined oms-tool-desktop"))
+    } else {
+        None
+    };
+
+    let mut plain_child = if confined_child.is_none() {
+        Some(
+            tokio::process::Command::new(&bin)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn oms-tool-desktop"),
+        )
+    } else {
+        None
+    };
+
+    let client = if let Some(c) = &mut confined_child {
+        RpcToolClient::connect(
+            c.take_stdout().expect("stdout"),
+            c.take_stdin().expect("stdin"),
+            ConnectionEpoch::new(5),
+            host_info,
+            Arc::new(NoopHostProxy),
+            limits,
+            WireDeadlines::default(),
+        )
+        .await
+        .expect("confined RPC handshake must succeed")
+    } else {
+        RpcToolClient::from_child(
+            plain_child.as_mut().unwrap(),
+            ConnectionEpoch::new(5),
+            host_info,
+            Arc::new(NoopHostProxy),
+            limits,
+            WireDeadlines::default(),
+        )
+        .await
+        .expect("RPC handshake must succeed")
+    };
+
+    assert_eq!(client.peer_info().module_id, MODULE_ID);
+
+    let tools = client.list_tools().await.expect("list_tools");
+    assert_eq!(tools.len(), 3);
+    let obs_desc = tools
+        .iter()
+        .find(|t| t.tool_id == DESKTOP_OBSERVE_TOOL_ID)
+        .expect("desktop_observe advertised");
+    assert_eq!(obs_desc.scheduling_class, SchedulingClass::Read);
+
+    let act_desc = tools
+        .iter()
+        .find(|t| t.tool_id == DESKTOP_ACT_TOOL_ID)
+        .expect("desktop_act advertised");
+    assert_eq!(act_desc.scheduling_class, SchedulingClass::Exec);
+    assert_eq!(act_desc.approval_severity, ApprovalSeverity::Critical);
+
+    let observe_grant = vec![cap_handle(DESKTOP_OBSERVE_CAPABILITY_HANDLE)];
+    let act_grant = vec![
+        cap_handle(DESKTOP_OBSERVE_CAPABILITY_HANDLE),
+        cap_handle(DESKTOP_ACT_CAPABILITY_HANDLE),
+    ];
+
+    // 1. Read-only `desktop_observe` over confined Protobuf stdio RPC
+    let obs_out = client
+        .invoke_tool(make_invocation(
+            100,
+            DESKTOP_OBSERVE_TOOL_ID,
+            json!({
+                "action": "observe",
+                "window_id": "win-editor"
+            }),
+            observe_grant.clone(),
+        ))
+        .await
+        .expect("RPC desktop_observe must succeed");
+    assert!(!obs_out.is_error);
+    assert_eq!(obs_out.details_json["screenshot"]["model_width"], 1280);
+    assert_eq!(obs_out.details_json["screenshot"]["model_height"], 720);
+
+    // 2. Mutating `desktop_act` denied when caller only holds `desktop-observe`!
+    let denied = client
+        .invoke_tool(make_invocation(
+            101,
+            DESKTOP_ACT_TOOL_ID,
+            json!({
+                "action": "act",
+                "window_id": "win-editor",
+                "target": "Run Checks"
+            }),
+            observe_grant,
+        ))
+        .await
+        .expect_err("RPC desktop_act without desktop-act capability must fail closed");
+    assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+
+    // 3. Mutating `desktop_act` with `desktop-act` capability + `expect` post-condition succeeds!
+    let act_out = client
+        .invoke_tool(make_invocation(
+            102,
+            DESKTOP_ACT_TOOL_ID,
+            json!({
+                "action": "act",
+                "window_id": "win-editor",
+                "target": "Run Checks",
+                "expect": {
+                    "kind": "text_contains",
+                    "substring": "Checks Passed"
+                }
+            }),
+            act_grant,
+        ))
+        .await
+        .expect("RPC desktop_act with desktop-act capability must succeed");
+    assert!(!act_out.is_error);
+    assert_eq!(act_out.details_json["resolved_ref"], "e3");
+    assert_eq!(act_out.details_json["expect_verified"], true);
+
+    client.shutdown();
+    drop(client);
+
+    if let Some(mut c) = confined_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), c.wait())
+            .await
+            .expect("confined child exits cleanly")
+            .expect("wait confined");
+        assert!(status.success(), "expected clean confined exit, got {status}");
+    } else if let Some(mut p) = plain_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), p.wait())
+            .await
+            .expect("child exits cleanly")
+            .expect("wait child");
+        assert!(status.success(), "expected clean exit, got {status}");
+    }
+}
