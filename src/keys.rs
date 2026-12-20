@@ -348,50 +348,7 @@ pub fn parse_and_validate_keychord(
     }
 
     if !policy.allow_destructive_chords {
-        // Guard `Alt+F4` (forcible window close)
-        if modifiers.alt && !modifiers.ctrl && !modifiers.meta && keys.contains(&KeyName::F4) {
-            return Err(DesktopError::DangerousKeychordBlocked {
-                chord: trimmed.to_owned(),
-                reason: "`Alt+F4` forcible window termination is blocked by default KeychordPolicy"
-                    .to_owned(),
-            });
-        }
-        // Guard `Meta+Q` / `Cmd+Q` (application quit)
-        if modifiers.meta && !modifiers.ctrl && !modifiers.alt && keys.contains(&KeyName::Char('q'))
-        {
-            return Err(DesktopError::DangerousKeychordBlocked {
-                chord: trimmed.to_owned(),
-                reason: "`Meta+Q` application quit is blocked by default KeychordPolicy".to_owned(),
-            });
-        }
-        // Guard `Ctrl+Alt+Delete` & `Ctrl+Alt+Backspace` & Linux VT switch `Ctrl+Alt+F1..F12`
-        if modifiers.ctrl && modifiers.alt {
-            let hits_system_trap = keys.iter().any(|k| {
-                matches!(
-                    k,
-                    KeyName::Delete
-                        | KeyName::Backspace
-                        | KeyName::F1
-                        | KeyName::F2
-                        | KeyName::F3
-                        | KeyName::F4
-                        | KeyName::F5
-                        | KeyName::F6
-                        | KeyName::F7
-                        | KeyName::F8
-                        | KeyName::F9
-                        | KeyName::F10
-                        | KeyName::F11
-                        | KeyName::F12
-                )
-            });
-            if hits_system_trap {
-                return Err(DesktopError::DangerousKeychordBlocked {
-                    chord: trimmed.to_owned(),
-                    reason: "system/session-killing `Ctrl+Alt+*` trap chord is blocked".to_owned(),
-                });
-            }
-        }
+        check_destructive_keychord(trimmed, modifiers, &keys)?;
     }
 
     Ok(ParsedKeychord {
@@ -399,6 +356,58 @@ pub fn parse_and_validate_keychord(
         modifiers,
         keys,
     })
+}
+
+fn check_destructive_keychord(
+    trimmed: &str,
+    modifiers: Modifiers,
+    keys: &[KeyName],
+) -> Result<(), DesktopError> {
+    // Guard `Alt+F4` (forcible window close) regardless of extra modifiers (e.g. `Meta+Alt+F4`, `Shift+Alt+F4`)
+    if modifiers.alt && keys.contains(&KeyName::F4) {
+        return Err(DesktopError::DangerousKeychordBlocked {
+            chord: trimmed.to_owned(),
+            reason: "`Alt+F4` forcible window termination is blocked by default KeychordPolicy"
+                .to_owned(),
+        });
+    }
+    // Guard `Meta+Q` / `Cmd+Q` (application quit) regardless of extra modifiers (e.g. `Meta+Alt+Q`, `Ctrl+Meta+Q`)
+    if modifiers.meta && keys.contains(&KeyName::Char('q')) {
+        return Err(DesktopError::DangerousKeychordBlocked {
+            chord: trimmed.to_owned(),
+            reason: "`Meta+Q` application quit is blocked by default KeychordPolicy".to_owned(),
+        });
+    }
+    // Guard `Ctrl+Alt+Delete` & `Ctrl+Alt+Backspace` & Linux VT switch `Ctrl+Alt+F1..F12`
+    // regardless of extra modifiers (e.g. `Ctrl+Alt+Shift+Delete`, `Ctrl+Alt+Meta+Delete`).
+    if modifiers.ctrl && modifiers.alt {
+        let hits_system_trap = keys.iter().any(|k| {
+            matches!(
+                k,
+                KeyName::Delete
+                    | KeyName::Backspace
+                    | KeyName::F1
+                    | KeyName::F2
+                    | KeyName::F3
+                    | KeyName::F4
+                    | KeyName::F5
+                    | KeyName::F6
+                    | KeyName::F7
+                    | KeyName::F8
+                    | KeyName::F9
+                    | KeyName::F10
+                    | KeyName::F11
+                    | KeyName::F12
+            )
+        });
+        if hits_system_trap {
+            return Err(DesktopError::DangerousKeychordBlocked {
+                chord: trimmed.to_owned(),
+                reason: "system/session-killing `Ctrl+Alt+*` trap chord is blocked".to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Parse a sequence of key strings into flat [`KeyName`] tokens.

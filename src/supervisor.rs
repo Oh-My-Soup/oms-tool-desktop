@@ -556,6 +556,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         caller_epoch: Option<u64>,
     ) -> Result<GestureReceipt, DesktopError> {
         self.check_mutation_lease(caller_epoch)?;
+        self.check_secure_input_freeze("gesture", window_id)?;
         let transform = self.active_or_primary_transform()?;
 
         let (mapped_start, mapped_end) = match &gesture {
@@ -786,7 +787,10 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                             .map_err(map_serde_err)
                     }
                     "ax" => {
-                        let roots = self.ax_tree(win_id)?;
+                        let mut roots = self.ax_tree(win_id)?;
+                        for root in &mut roots {
+                            redact_secure_ax_node(root);
+                        }
                         let text = roots
                             .iter()
                             .map(AxNode::render_ax_text)
@@ -923,6 +927,15 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     }
 }
 
+fn redact_secure_ax_node(node: &mut AxNode) {
+    if node.role.is_password() || node.is_secure {
+        node.value = Some("[REDACTED]".to_owned());
+    }
+    for child in &mut node.children {
+        redact_secure_ax_node(child);
+    }
+}
+
 fn resolve_act_candidate<'a>(roots: &'a [AxNode], target: &str) -> Option<&'a AxNode> {
     let norm_ref = normalize_ax_ref(target);
     // 1. Exact `ax_ref` match
@@ -1043,6 +1056,14 @@ fn verify_expect_condition(
         ExpectCondition::ValueEquals { ax_ref, expected } => {
             let found = roots.iter().find_map(|r| r.find_by_ref(ax_ref));
             match found {
+                Some(n) if n.role.is_password() || n.is_secure => {
+                    Err(DesktopError::SecureInputBlocked {
+                        operation: "expect.value_equals".to_owned(),
+                        reason: format!(
+                            "AX ref `{ax_ref}` is a protected password/secure entry field"
+                        ),
+                    })
+                }
                 Some(n) if n.value.as_deref() == Some(expected.as_str()) => Ok(()),
                 Some(n) => Err(DesktopError::ExpectConditionFailed {
                     condition: condition.describe(),

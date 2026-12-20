@@ -902,3 +902,200 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
         assert!(status.success(), "expected clean exit, got {status}");
     }
 }
+
+#[test]
+fn c1_password_field_redacted_in_window_ax_and_blocked_in_value_equals_expect() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    supervisor.backend_mut().open_password_dialog("win-editor");
+
+    // 1. `ExpectCondition::ValueEquals` on a PasswordText / is_secure node MUST fail closed with
+    // `SecureInputBlocked` and MUST NEVER leak the secret value in the error message (both mismatch and match).
+    let wrong_err = supervisor
+        .expect(
+            "win-editor",
+            &ExpectCondition::ValueEquals {
+                ax_ref: "pwd-input".to_owned(),
+                expected: "not-the-password".to_owned(),
+            },
+        )
+        .expect_err("ValueEquals mismatch on password field must fail closed");
+    assert!(
+        matches!(wrong_err, DesktopError::SecureInputBlocked { .. }),
+        "expected SecureInputBlocked, got {wrong_err:?}"
+    );
+    assert!(
+        !wrong_err.to_string().contains("hunter2"),
+        "error message leaked password value: {wrong_err}"
+    );
+
+    let exact_err = supervisor
+        .expect(
+            "win-editor",
+            &ExpectCondition::ValueEquals {
+                ax_ref: "pwd-input".to_owned(),
+                expected: "hunter2".to_owned(),
+            },
+        )
+        .expect_err("ValueEquals exact match on password field must also fail closed (no oracle)");
+    assert!(
+        matches!(exact_err, DesktopError::SecureInputBlocked { .. }),
+        "expected SecureInputBlocked, got {exact_err:?}"
+    );
+    assert!(
+        !exact_err.to_string().contains("hunter2"),
+        "error message leaked password value: {exact_err}"
+    );
+
+    // 2. `window(id).ax()` call chain MUST recursively redact password/secure `AxNode` values before serializing `roots`.
+    let ax_resp = supervisor
+        .execute_call_chain(
+            &[
+                CallChainStep {
+                    method: "window".to_owned(),
+                    args: vec![json!("win-editor")],
+                },
+                CallChainStep {
+                    method: "ax".to_owned(),
+                    args: vec![],
+                },
+            ],
+            None,
+        )
+        .expect("window.ax() call chain succeeds with redacted password nodes");
+
+    let serialized = serde_json::to_string(&ax_resp).expect("serialize ax response");
+    assert!(
+        !serialized.contains("hunter2"),
+        "window(id).ax() leaked raw password value in JSON: {serialized}"
+    );
+    assert!(
+        serialized.contains("[REDACTED]"),
+        "window(id).ax() must mark password field value as [REDACTED]: {serialized}"
+    );
+
+    // Verify nested `pwd-input` inside `roots` specifically has `value == "[REDACTED]"`
+    let roots: Vec<oms_tool_desktop::AxNode> =
+        serde_json::from_value(ax_resp["roots"].clone()).expect("deserialize roots");
+    let pwd_node = roots
+        .iter()
+        .find_map(|r| r.find_by_ref("pwd-input"))
+        .expect("pwd-input present in roots");
+    assert_eq!(pwd_node.value.as_deref(), Some("[REDACTED]"));
+}
+
+#[test]
+fn h1_gesture_blocked_fail_closed_during_secure_input_and_focused_password_text() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+
+    // Case 1: Focused PasswordText node freezes pointer gestures
+    supervisor.backend_mut().open_password_dialog("win-editor");
+    let err_click = supervisor
+        .gesture(
+            Some("win-editor"),
+            GestureSpec::Click {
+                x: 400.0,
+                y: 300.0,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            None,
+        )
+        .expect_err("gesture click must fail closed when PasswordText is focused");
+    assert!(matches!(err_click, DesktopError::SecureInputBlocked { .. }));
+
+    let err_chain_click = supervisor
+        .execute_call_chain(
+            &[
+                CallChainStep {
+                    method: "window".to_owned(),
+                    args: vec![json!("win-editor")],
+                },
+                CallChainStep {
+                    method: "click".to_owned(),
+                    args: vec![json!(400.0), json!(300.0)],
+                },
+            ],
+            None,
+        )
+        .expect_err("window.click call chain must fail closed during secure input");
+    assert!(matches!(
+        err_chain_click,
+        DesktopError::SecureInputBlocked { .. }
+    ));
+    assert!(
+        supervisor.backend().recorded_events().is_empty(),
+        "no pointer event may reach backend during PasswordText freeze"
+    );
+
+    // Case 2: OS-level secure_input_active freezes pointer gestures
+    supervisor
+        .backend_mut()
+        .close_dialog("win-editor", "pwd-dlg", Some("e5"));
+    supervisor
+        .backend_mut()
+        .set_secure_input(true, Some("sudo"));
+    let err_os_sec = supervisor
+        .gesture(
+            None,
+            GestureSpec::Drag {
+                from_x: 100.0,
+                from_y: 100.0,
+                to_x: 200.0,
+                to_y: 200.0,
+                button: MouseButton::Left,
+            },
+            None,
+        )
+        .expect_err("gesture drag must fail closed when OS secure_input_active is true");
+    assert!(matches!(err_os_sec, DesktopError::SecureInputBlocked { .. }));
+    assert!(
+        supervisor.backend().recorded_events().is_empty(),
+        "no pointer event may reach backend during OS secure input"
+    );
+
+    // Clearing secure input restores pointer gestures
+    supervisor.backend_mut().set_secure_input(false, None);
+    supervisor
+        .gesture(
+            Some("win-editor"),
+            GestureSpec::Move { x: 120.0, y: 120.0 },
+            None,
+        )
+        .expect("gesture succeeds once secure input clears");
+}
+
+#[test]
+fn l1_destructive_keychords_blocked_even_with_extra_modifiers() {
+    let policy = KeychordPolicy::default();
+    for bypass in [
+        "Alt+F4",
+        "Meta+Alt+F4",
+        "Shift+Alt+F4",
+        "Ctrl+Alt+F4",
+        "Ctrl+Meta+Alt+F4",
+        "Meta+Q",
+        "Meta+Alt+Q",
+        "Ctrl+Meta+Q",
+        "Shift+Meta+Q",
+        "Ctrl+Alt+Meta+Q",
+        "Ctrl+Alt+Delete",
+        "Ctrl+Alt+Shift+Delete",
+        "Ctrl+Alt+Meta+Delete",
+        "Ctrl+Alt+Shift+Backspace",
+        "Ctrl+Alt+Meta+F2",
+    ] {
+        assert!(
+            matches!(
+                parse_and_validate_keychord(bypass, policy),
+                Err(DesktopError::DangerousKeychordBlocked { .. })
+            ),
+            "destructive keychord `{bypass}` with extra modifiers must remain blocked"
+        );
+    }
+
+    // Non-destructive chords remain permitted
+    for safe in ["Ctrl+Shift+Q", "Alt+Shift+Q", "Ctrl+Shift+F4", "Ctrl+C"] {
+        parse_and_validate_keychord(safe, policy)
+            .unwrap_or_else(|e| panic!("safe chord `{safe}` should be allowed, got {e}"));
+    }
+}
