@@ -1099,3 +1099,103 @@ fn l1_destructive_keychords_blocked_even_with_extra_modifiers() {
             .unwrap_or_else(|e| panic!("safe chord `{safe}` should be allowed, got {e}"));
     }
 }
+
+#[test]
+fn h30_compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate_mapping() {
+    use oms_compaction_kernel::{
+        fit_capture_dimensions, fit_standard_capture_dimensions, map_model_point_to_native,
+        MAX_CAPTURE_H, MAX_CAPTURE_W,
+    };
+
+    // 1. Constants are bound directly to the Verus-verified `oms-compaction-kernel`
+    assert_eq!(COORDINATE_SAFE_MAX_CAPTURE_WIDTH, MAX_CAPTURE_W);
+    assert_eq!(COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, MAX_CAPTURE_H);
+
+    // 2. Standard and custom capture fitting match `oms-compaction-kernel` across aspect ratios
+    //    including portrait, 1:1 unscaled, and extreme `u32::MAX` overflow-free dimensions
+    for (nw, nh) in [
+        (1024, 768),
+        (1280, 896),
+        (1920, 1440),
+        (2560, 1440),
+        (3840, 2160),
+        (1200, 2400),
+        (u32::MAX, u32::MAX),
+    ] {
+        let expected = fit_standard_capture_dimensions(nw, nh).expect("kernel fit");
+        let t = CoordinateTransform::from_native_resolution(nw, nh).expect("transform");
+        assert_eq!((t.model_width, t.model_height), expected);
+        assert!(t.is_coordinate_safe());
+
+        // Exact integer pixel mapping delegates directly to `oms_compaction_kernel::map_model_point_to_native`
+        let (mx, my) = (t.model_width - 1, t.model_height - 1);
+        let expected_nat =
+            map_model_point_to_native(mx, my, t.model_width, t.model_height, nw, nh)
+                .expect("kernel map");
+        let actual_nat = t
+            .model_pixel_to_native_pixel(mx, my)
+            .expect("model_pixel_to_native_pixel");
+        assert_eq!(actual_nat, expected_nat);
+        assert!(actual_nat.0 < nw && actual_nat.1 < nh);
+
+        let expected_mod =
+            map_model_point_to_native(actual_nat.0, actual_nat.1, nw, nh, t.model_width, t.model_height)
+                .expect("kernel inverse map");
+        let actual_mod = t
+            .native_pixel_to_model_pixel(actual_nat.0, actual_nat.1)
+            .expect("native_pixel_to_model_pixel");
+        assert_eq!(actual_mod, expected_mod);
+        assert!(actual_mod.0 < t.model_width && actual_mod.1 < t.model_height);
+
+        // Edge-of-frame `f64` coordinate strictly stays in-bounds `< native`
+        let edge = t
+            .model_to_display_point(
+                f64::from(t.model_width).next_down(),
+                f64::from(t.model_height).next_down(),
+            )
+            .expect("edge point maps strictly in-bounds");
+        assert!(edge.native_pixel_x < f64::from(nw));
+        assert!(edge.native_pixel_y < f64::from(nh));
+    }
+
+    // 3. Custom max bounds use `fit_capture_dimensions`
+    let custom_expected = fit_capture_dimensions(3840, 2160, 640, 480).expect("custom fit");
+    let custom = CoordinateTransform::new(3840, 2160, -1920, 100, 1920, 1080, 2.0, 640, 480)
+        .expect("custom transform");
+    assert_eq!((custom.model_width, custom.model_height), custom_expected);
+
+    // Non-zero negative display origin logical <-> model roundtrip
+    let (mx, my) = custom
+        .logical_to_model_point(-960.0, 640.0)
+        .expect("logical_to_model_point");
+    let mapped = custom
+        .model_to_display_point(mx, my)
+        .expect("model_to_display_point");
+    assert!((mapped.logical_x - (-960.0)).abs() < 1e-9);
+    assert!((mapped.logical_y - 640.0).abs() < 1e-9);
+    assert!((mapped.native_pixel_x - 1920.0).abs() < 1e-9);
+    assert!((mapped.native_pixel_y - 1080.0).abs() < 1e-9);
+
+    // 4. Non-divisible 4:3 aspect ratio (`1920x1440 -> 1195x896`) bidirectional roundtrip accuracy
+    let four_three = CoordinateTransform::from_native_resolution(1920, 1440).expect("4:3");
+    for (nx, ny) in [(0.0, 0.0), (500.0, 777.0), (1919.5, 1439.25)] {
+        let (mx, my) = four_three.display_to_model_point(nx, ny).expect("forward");
+        let back = four_three.model_to_display_point(mx, my).expect("inverse");
+        assert!((back.native_pixel_x - nx).abs() < 1e-9);
+        assert!((back.native_pixel_y - ny).abs() < 1e-9);
+    }
+
+    // 5. Zero dimensions & out-of-bounds integer pixels fail closed via kernel error mapping
+    assert!(matches!(
+        CoordinateTransform::from_native_resolution(0, 1080),
+        Err(DesktopError::InvalidCoordinate { .. })
+    ));
+    assert!(matches!(
+        CoordinateTransform::new(1920, 1080, 0, 0, 1920, 1080, 1.0, 0, 896),
+        Err(DesktopError::InvalidCoordinate { .. })
+    ));
+    assert!(matches!(
+        four_three.model_pixel_to_native_pixel(four_three.model_width, 0),
+        Err(DesktopError::InvalidCoordinate { .. })
+    ));
+}

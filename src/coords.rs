@@ -1,16 +1,107 @@
 //! Coordinate-safe capture sizing (`<= 1280x896`), pure-Rust RGBA downscaling, and
-//! bidirectional model-screenshot <-> native-display pointer coordinate mapping
+//! bidirectional model-screenshot <-> native-display pointer coordinate mapping backed directly
+//! by the Verus-verified `oms-compaction-kernel` overflow-free integer coordinate primitives
 //! (matching upstream `packages/coding-agent/src/tools/computer.ts` lines 40–57 and
 //! `crates/natives/src/desktop/frame.rs`).
 
 use crate::types::{CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow};
+use oms_compaction_kernel::{
+    fit_capture_dimensions, fit_standard_capture_dimensions, map_model_point_to_native,
+    CompactionKernelError, MAX_CAPTURE_H, MAX_CAPTURE_W,
+};
 use serde::{Deserialize, Serialize};
 
-/// Empirically verified maximum model-visible screenshot width preserving 1:1 coordinate fidelity.
-pub const COORDINATE_SAFE_MAX_CAPTURE_WIDTH: u32 = 1280;
+/// Empirically verified maximum model-visible screenshot width preserving 1:1 coordinate fidelity
+/// (sourced directly from Verus-verified [`oms_compaction_kernel::MAX_CAPTURE_W`]).
+pub const COORDINATE_SAFE_MAX_CAPTURE_WIDTH: u32 = MAX_CAPTURE_W;
 
-/// Empirically verified maximum model-visible screenshot height preserving 1:1 coordinate fidelity.
-pub const COORDINATE_SAFE_MAX_CAPTURE_HEIGHT: u32 = 896;
+/// Empirically verified maximum model-visible screenshot height preserving 1:1 coordinate fidelity
+/// (sourced directly from Verus-verified [`oms_compaction_kernel::MAX_CAPTURE_H`]).
+pub const COORDINATE_SAFE_MAX_CAPTURE_HEIGHT: u32 = MAX_CAPTURE_H;
+
+fn map_kernel_error(err: CompactionKernelError) -> DesktopError {
+    match err {
+        CompactionKernelError::ZeroDimension => DesktopError::InvalidCoordinate {
+            message: "display, logical, and max capture dimensions must all be >= 1".to_owned(),
+        },
+        CompactionKernelError::CoordinateOutOfBounds => DesktopError::InvalidCoordinate {
+            message: "coordinate is outside verified capture bounds".to_owned(),
+        },
+        other => DesktopError::InvalidCoordinate {
+            message: format!("verified compaction kernel coordinate error: {other:?}"),
+        },
+    }
+}
+
+fn clamp_strictly_below(val: f64, upper: u32) -> f64 {
+    let limit = f64::from(upper);
+    if val >= limit {
+        limit.next_down()
+    } else if val < 0.0 {
+        0.0
+    } else {
+        val
+    }
+}
+
+/// Project a coordinate `(x, y)` in `[0, src_w) x [0, src_h)` into `[0, dst_w) x [0, dst_h)`
+/// using the Verus-verified overflow-free integer projection
+/// [`oms_compaction_kernel::map_model_point_to_native`] for the base pixel quotient and widened
+/// `u64` exact rational remainder + sub-pixel offset preservation.
+fn project_point_verified(
+    x: f64,
+    y: f64,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out_of_bounds_msg: impl FnOnce() -> String,
+) -> Result<(f64, f64), DesktopError> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x >= f64::from(src_w)
+        || y >= f64::from(src_h)
+    {
+        return Err(DesktopError::InvalidCoordinate {
+            message: out_of_bounds_msg(),
+        });
+    }
+
+    // Because `0.0 <= x < src_w` and every `u32` is exactly representable in `f64`,
+    // `ix < src_w` and `iy < src_h`, while `fx, fy` lie in `[0.0, 1.0)`.
+    let ix = x.floor() as u32;
+    let iy = y.floor() as u32;
+    let fx = x - f64::from(ix);
+    let fy = y - f64::from(iy);
+
+    // Execute Verus-verified overflow-free `u64` integer projection `floor((i * dst) / src)`.
+    let (base_x, base_y) = map_model_point_to_native(ix, iy, src_w, src_h, dst_w, dst_h)
+        .map_err(map_kernel_error)?;
+
+    // Exact widened `u64` remainder (`u32::MAX * u32::MAX < u64::MAX`, zero overflow):
+    // `((ix + f) * dst) / src = base + (rem + f * dst) / src`.
+    let rem_x = (u64::from(ix) * u64::from(dst_w)) % u64::from(src_w);
+    let rem_y = (u64::from(iy) * u64::from(dst_h)) % u64::from(src_h);
+
+    let px = if rem_x == 0 && fx == 0.0 {
+        f64::from(base_x)
+    } else {
+        let raw =
+            f64::from(base_x) + (rem_x as f64 + fx * f64::from(dst_w)) / f64::from(src_w);
+        clamp_strictly_below(raw, dst_w)
+    };
+    let py = if rem_y == 0 && fy == 0.0 {
+        f64::from(base_y)
+    } else {
+        let raw =
+            f64::from(base_y) + (rem_y as f64 + fy * f64::from(dst_h)) / f64::from(src_h);
+        clamp_strictly_below(raw, dst_h)
+    };
+
+    Ok((px, py))
+}
 
 /// Native physical pixel + global logical desktop coordinates mapped from a model screenshot point.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -42,7 +133,8 @@ pub struct CoordinateTransform {
 }
 
 impl CoordinateTransform {
-    /// Construct a coordinate-safe transform bounded by `(max_width, max_height)` (never upscaling).
+    /// Construct a coordinate-safe transform bounded by `(max_width, max_height)` (never upscaling),
+    /// using the Verus-verified overflow-free `oms-compaction-kernel` capture dimension fitter.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         native_pixel_width: u32,
@@ -55,13 +147,7 @@ impl CoordinateTransform {
         max_width: u32,
         max_height: u32,
     ) -> Result<Self, DesktopError> {
-        if native_pixel_width == 0
-            || native_pixel_height == 0
-            || logical_width == 0
-            || logical_height == 0
-            || max_width == 0
-            || max_height == 0
-        {
+        if logical_width == 0 || logical_height == 0 {
             return Err(DesktopError::InvalidCoordinate {
                 message: "display, logical, and max capture dimensions must all be >= 1".to_owned(),
             });
@@ -72,16 +158,18 @@ impl CoordinateTransform {
             });
         }
 
-        let ratio_w = f64::from(max_width) / f64::from(native_pixel_width);
-        let ratio_h = f64::from(max_height) / f64::from(native_pixel_height);
-        let ratio = 1.0_f64.min(ratio_w).min(ratio_h);
-
-        let model_width = (f64::from(native_pixel_width) * ratio)
-            .round()
-            .clamp(1.0, f64::from(max_width)) as u32;
-        let model_height = (f64::from(native_pixel_height) * ratio)
-            .round()
-            .clamp(1.0, f64::from(max_height)) as u32;
+        let (model_width, model_height) =
+            if max_width == MAX_CAPTURE_W && max_height == MAX_CAPTURE_H {
+                fit_standard_capture_dimensions(native_pixel_width, native_pixel_height)
+            } else {
+                fit_capture_dimensions(
+                    native_pixel_width,
+                    native_pixel_height,
+                    max_width,
+                    max_height,
+                )
+            }
+            .map_err(map_kernel_error)?;
 
         Ok(Self {
             native_pixel_width,
@@ -116,8 +204,25 @@ impl CoordinateTransform {
         window: &DesktopWindow,
         dpi_scale: f64,
     ) -> Result<Self, DesktopError> {
-        let px_w = (f64::from(window.width) * dpi_scale).round().max(1.0) as u32;
-        let px_h = (f64::from(window.height) * dpi_scale).round().max(1.0) as u32;
+        if !dpi_scale.is_finite() || dpi_scale <= 0.0 {
+            return Err(DesktopError::InvalidCoordinate {
+                message: format!("invalid display dpi_scale `{dpi_scale}`"),
+            });
+        }
+        let px_w = if window.width == 0 {
+            0
+        } else {
+            (f64::from(window.width) * dpi_scale)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32
+        };
+        let px_h = if window.height == 0 {
+            0
+        } else {
+            (f64::from(window.height) * dpi_scale)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32
+        };
         Self::new(
             px_w,
             px_h,
@@ -153,29 +258,64 @@ impl CoordinateTransform {
             && self.model_height <= COORDINATE_SAFE_MAX_CAPTURE_HEIGHT
     }
 
+    /// Exact Verus-verified overflow-free integer projection from model pixel `(model_x, model_y)`
+    /// in `[0..model_width) x [0..model_height)` to native physical pixel `(nat_x, nat_y)`
+    /// in `[0..native_pixel_width) x [0..native_pixel_height)`.
+    pub fn model_pixel_to_native_pixel(
+        &self,
+        model_x: u32,
+        model_y: u32,
+    ) -> Result<(u32, u32), DesktopError> {
+        map_model_point_to_native(
+            model_x,
+            model_y,
+            self.model_width,
+            self.model_height,
+            self.native_pixel_width,
+            self.native_pixel_height,
+        )
+        .map_err(map_kernel_error)
+    }
+
+    /// Exact Verus-verified overflow-free integer projection from native physical pixel
+    /// `(native_x, native_y)` in `[0..native_pixel_width) x [0..native_pixel_height)` to
+    /// model screenshot pixel `(model_x, model_y)` in `[0..model_width) x [0..model_height)`.
+    pub fn native_pixel_to_model_pixel(
+        &self,
+        native_x: u32,
+        native_y: u32,
+    ) -> Result<(u32, u32), DesktopError> {
+        map_model_point_to_native(
+            native_x,
+            native_y,
+            self.native_pixel_width,
+            self.native_pixel_height,
+            self.model_width,
+            self.model_height,
+        )
+        .map_err(map_kernel_error)
+    }
+
     /// Forward map: native display pixel coordinate `(native_x, native_y)` -> model screenshot `(model_x, model_y)`.
     pub fn display_to_model_point(
         &self,
         native_x: f64,
         native_y: f64,
     ) -> Result<(f64, f64), DesktopError> {
-        if !native_x.is_finite()
-            || !native_y.is_finite()
-            || native_x < 0.0
-            || native_y < 0.0
-            || native_x >= f64::from(self.native_pixel_width)
-            || native_y >= f64::from(self.native_pixel_height)
-        {
-            return Err(DesktopError::InvalidCoordinate {
-                message: format!(
+        project_point_verified(
+            native_x,
+            native_y,
+            self.native_pixel_width,
+            self.native_pixel_height,
+            self.model_width,
+            self.model_height,
+            || {
+                format!(
                     "native pixel ({native_x}, {native_y}) is outside native frame ({}x{} px)",
                     self.native_pixel_width, self.native_pixel_height
-                ),
-            });
-        }
-        let mx = native_x * f64::from(self.model_width) / f64::from(self.native_pixel_width);
-        let my = native_y * f64::from(self.model_height) / f64::from(self.native_pixel_height);
-        Ok((mx, my))
+                )
+            },
+        )
     }
 
     /// Forward map: global logical desktop point `(logical_x, logical_y)` -> model screenshot `(model_x, model_y)`.
@@ -186,22 +326,19 @@ impl CoordinateTransform {
     ) -> Result<(f64, f64), DesktopError> {
         let rel_x = logical_x - f64::from(self.origin_logical_x);
         let rel_y = logical_y - f64::from(self.origin_logical_y);
-        if !rel_x.is_finite()
-            || !rel_y.is_finite()
-            || rel_x < 0.0
-            || rel_y < 0.0
-            || rel_x >= f64::from(self.logical_width)
-            || rel_y >= f64::from(self.logical_height)
-        {
-            return Err(DesktopError::InvalidCoordinate {
-                message: format!(
+        project_point_verified(
+            rel_x,
+            rel_y,
+            self.logical_width,
+            self.logical_height,
+            self.model_width,
+            self.model_height,
+            || {
+                format!(
                     "logical point ({logical_x}, {logical_y}) is outside captured target bounds"
-                ),
-            });
-        }
-        let mx = rel_x * f64::from(self.model_width) / f64::from(self.logical_width);
-        let my = rel_y * f64::from(self.model_height) / f64::from(self.logical_height);
-        Ok((mx, my))
+                )
+            },
+        )
     }
 
     /// Inverse map: model-visible screenshot pixel `(model_x, model_y)` -> exact native physical
@@ -211,30 +348,35 @@ impl CoordinateTransform {
         model_x: f64,
         model_y: f64,
     ) -> Result<DisplayMappedPoint, DesktopError> {
-        if !model_x.is_finite()
-            || !model_y.is_finite()
-            || model_x < 0.0
-            || model_y < 0.0
-            || model_x >= f64::from(self.model_width)
-            || model_y >= f64::from(self.model_height)
-        {
-            return Err(DesktopError::InvalidCoordinate {
-                message: format!(
-                    "model coordinate ({model_x}, {model_y}) is outside last capture frame ({}x{} px)",
-                    self.model_width, self.model_height
-                ),
-            });
-        }
+        let oob = || {
+            format!(
+                "model coordinate ({model_x}, {model_y}) is outside last capture frame ({}x{} px)",
+                self.model_width, self.model_height
+            )
+        };
 
-        let native_pixel_x =
-            model_x * f64::from(self.native_pixel_width) / f64::from(self.model_width);
-        let native_pixel_y =
-            model_y * f64::from(self.native_pixel_height) / f64::from(self.model_height);
+        let (native_pixel_x, native_pixel_y) = project_point_verified(
+            model_x,
+            model_y,
+            self.model_width,
+            self.model_height,
+            self.native_pixel_width,
+            self.native_pixel_height,
+            oob,
+        )?;
 
-        let logical_x = f64::from(self.origin_logical_x)
-            + model_x * f64::from(self.logical_width) / f64::from(self.model_width);
-        let logical_y = f64::from(self.origin_logical_y)
-            + model_y * f64::from(self.logical_height) / f64::from(self.model_height);
+        let (rel_logical_x, rel_logical_y) = project_point_verified(
+            model_x,
+            model_y,
+            self.model_width,
+            self.model_height,
+            self.logical_width,
+            self.logical_height,
+            oob,
+        )?;
+
+        let logical_x = f64::from(self.origin_logical_x) + rel_logical_x;
+        let logical_y = f64::from(self.origin_logical_y) + rel_logical_y;
 
         Ok(DisplayMappedPoint {
             model_x,
@@ -253,6 +395,15 @@ pub fn downscale_rgba_frame(
     source: &CapturedFrame,
     transform: &CoordinateTransform,
 ) -> Result<CapturedFrame, DesktopError> {
+    if source.width == 0
+        || source.height == 0
+        || transform.model_width == 0
+        || transform.model_height == 0
+    {
+        return Err(DesktopError::InvalidCoordinate {
+            message: "source and model capture dimensions must all be >= 1".to_owned(),
+        });
+    }
     if source.width != transform.native_pixel_width
         || source.height != transform.native_pixel_height
     {
@@ -277,7 +428,13 @@ pub fn downscale_rgba_frame(
     let src_h = source.height as usize;
     let out_w = dst_w as usize;
     let out_h = dst_h as usize;
-    let mut dst_rgba = vec![0u8; out_w * out_h * 4];
+    let dst_len = out_w
+        .checked_mul(out_h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| DesktopError::InvalidCoordinate {
+            message: "downscaled frame byte size overflowed".to_owned(),
+        })?;
+    let mut dst_rgba = vec![0u8; dst_len];
 
     for dy in 0..out_h {
         let sy_center = ((dy as f64 + 0.5) * (src_h as f64) / (out_h as f64) - 0.5)

@@ -11,6 +11,7 @@ async-trait = "0.1"
 base64 = "0.22"
 crc32fast = "1.5"
 flate2 = "1.1"
+oms-compaction-kernel = { path = "../oms-engine/crates/oms-compaction-kernel" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
