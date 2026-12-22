@@ -3,19 +3,8 @@
 //! secure-input / `PasswordText` fail-closed freeze, user-takeover turn-owner lease fencing,
 //! and OMS Slot 3 `Tool` (`DesktopTool`, `DesktopObserveTool`, `DesktopActTool`) capability gating.
 
-use crate::ax_delta::{AxDeltaTracker, VersionedAxDelta};
-use crate::coords::{
-    downscale_rgba_frame, CoordinateTransform, DisplayMappedPoint,
-    COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH,
-};
-use crate::keys::{
-    is_read_only_call_chain, parse_and_validate_keychord, CallChainStep, GestureSpec,
-    KeychordPolicy, MouseButton, ParsedKeychord,
-};
-use crate::types::{
-    normalize_ax_ref, AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow,
-    FeatureCaps, FrontApp,
-};
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
@@ -24,9 +13,24 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+
+use crate::{
+    ax_delta::{AxDeltaTracker, VersionedAxDelta},
+    coords::{
+        COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH, CoordinateTransform,
+        DisplayMappedPoint, downscale_rgba_frame,
+    },
+    keys::{
+        CallChainStep, GestureSpec, KeychordPolicy, MouseButton, ParsedKeychord,
+        is_read_only_call_chain, parse_and_validate_keychord,
+    },
+    types::{
+        AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow, FeatureCaps,
+        FrontApp, normalize_ax_ref,
+    },
+};
 
 /// Canonical unified computer-use tool identifier.
 pub const DESKTOP_TOOL_ID: &str = "desktop";
@@ -72,11 +76,7 @@ pub trait DesktopBackend: Send + Sync {
         window_id: Option<&str>,
         text: &str,
     ) -> Result<(), DesktopError>;
-    fn dispatch_paste(
-        &mut self,
-        window_id: Option<&str>,
-        text: &str,
-    ) -> Result<(), DesktopError>;
+    fn dispatch_paste(&mut self, window_id: Option<&str>, text: &str) -> Result<(), DesktopError>;
     fn perform_ax_action(
         &mut self,
         window_id: &str,
@@ -434,8 +434,11 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         let transform = CoordinateTransform::for_display_coordinate_safe(&display)?;
 
         let scaled_frame = if redact_pixels {
-            let mut scrubbed =
-                CapturedFrame::solid(transform.model_width, transform.model_height, [0, 0, 0, 255])?;
+            let mut scrubbed = CapturedFrame::solid(
+                transform.model_width,
+                transform.model_height,
+                [0, 0, 0, 255],
+            )?;
             scrubbed.redacted = true;
             scrubbed
         } else {
@@ -519,11 +522,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     }
 
     /// Verify a post-condition against `window_id`'s live AX tree (`SchedulingClass::Read`).
-    pub fn expect(
-        &self,
-        window_id: &str,
-        condition: &ExpectCondition,
-    ) -> Result<(), DesktopError> {
+    pub fn expect(&self, window_id: &str, condition: &ExpectCondition) -> Result<(), DesktopError> {
         let roots = self.backend.ax_tree(window_id)?;
         verify_expect_condition(&roots, condition)
     }
@@ -563,9 +562,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             GestureSpec::Click { x, y, .. }
             | GestureSpec::DoubleClick { x, y, .. }
             | GestureSpec::Move { x, y }
-            | GestureSpec::Scroll { x, y, .. } => {
-                (transform.model_to_display_point(*x, *y)?, None)
-            }
+            | GestureSpec::Scroll { x, y, .. } => (transform.model_to_display_point(*x, *y)?, None),
             GestureSpec::Drag {
                 from_x,
                 from_y,
@@ -686,12 +683,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             });
         }
 
-        self.backend.perform_ax_action(
-            &req.window_id,
-            &resolved_ref,
-            action_name,
-            payload,
-        )?;
+        self.backend
+            .perform_ax_action(&req.window_id, &resolved_ref, action_name, payload)?;
 
         let mut expect_verified = false;
         if let Some(cond) = &req.expect {
@@ -727,7 +720,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         if chain.len() == 1 {
             return match root.method.as_str() {
                 "capabilities" | "features" => {
-                    serde_json::to_value(self.feature_caps()?).map_err( map_serde_err )
+                    serde_json::to_value(self.feature_caps()?).map_err(map_serde_err)
                 }
                 "displays" => serde_json::to_value(self.displays()?).map_err(map_serde_err),
                 "windows" | "list_windows" => {
@@ -782,10 +775,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             "window" => {
                 let win_id = extract_str_arg(&root.args, 0, "window_id")?;
                 match step.method.as_str() {
-                    "observe" => {
-                        serde_json::to_value(self.observe(Some(win_id), None, false)?)
-                            .map_err(map_serde_err)
-                    }
+                    "observe" => serde_json::to_value(self.observe(Some(win_id), None, false)?)
+                        .map_err(map_serde_err),
                     "ax" => {
                         let mut roots = self.ax_tree(win_id)?;
                         for root in &mut roots {
@@ -847,10 +838,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                         serde_json::to_value(self.capture_frame(Some(disp_id))?)
                             .map_err(map_serde_err)
                     }
-                    "observe" => {
-                        serde_json::to_value(self.observe(None, Some(disp_id), false)?)
-                            .map_err(map_serde_err)
-                    }
+                    "observe" => serde_json::to_value(self.observe(None, Some(disp_id), false)?)
+                        .map_err(map_serde_err),
                     other => Err(DesktopError::InvalidCallChain {
                         message: format!("unhandled display handle method `{other}`"),
                     }),
@@ -869,8 +858,12 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                         };
                         Ok(json!({ "window_id": win_id, "ref": norm_ref, "value": val }))
                     }
-                    "bounds" => Ok(json!({ "window_id": win_id, "ref": norm_ref, "bounds": node.bounds })),
-                    "actions" => Ok(json!({ "window_id": win_id, "ref": norm_ref, "actions": node.actions })),
+                    "bounds" => {
+                        Ok(json!({ "window_id": win_id, "ref": norm_ref, "bounds": node.bounds }))
+                    }
+                    "actions" => {
+                        Ok(json!({ "window_id": win_id, "ref": norm_ref, "actions": node.actions }))
+                    }
                     "press" | "click" | "perform" => {
                         let outcome = self.act(
                             DesktopActRequest {
@@ -1067,7 +1060,10 @@ fn verify_expect_condition(
                 Some(n) if n.value.as_deref() == Some(expected.as_str()) => Ok(()),
                 Some(n) => Err(DesktopError::ExpectConditionFailed {
                     condition: condition.describe(),
-                    reason: format!("AX ref `{ax_ref}` value was {:?}, expected {expected:?}", n.value),
+                    reason: format!(
+                        "AX ref `{ax_ref}` value was {:?}, expected {expected:?}",
+                        n.value
+                    ),
                 }),
                 None => Err(DesktopError::ExpectConditionFailed {
                     condition: condition.describe(),
@@ -1089,11 +1085,7 @@ fn verify_expect_condition(
     }
 }
 
-fn extract_str_arg<'a>(
-    args: &'a [Value],
-    idx: usize,
-    name: &str,
-) -> Result<&'a str, DesktopError> {
+fn extract_str_arg<'a>(args: &'a [Value], idx: usize, name: &str) -> Result<&'a str, DesktopError> {
     args.get(idx)
         .and_then(Value::as_str)
         .ok_or_else(|| DesktopError::InvalidCallChain {
@@ -1198,11 +1190,10 @@ struct DesktopToolInput {
 /// Classify a JSON tool invocation payload into read-only (`SchedulingClass::Read`) vs
 /// mutating (`SchedulingClass::Exec` + `ApprovalSeverity::Critical`) authority.
 pub fn classify_desktop_invocation(args: &Value) -> Result<DesktopActionAuthority, DesktopError> {
-    let parsed: DesktopToolInput = serde_json::from_value(args.clone()).map_err(|e| {
-        DesktopError::InvalidCallChain {
+    let parsed: DesktopToolInput =
+        serde_json::from_value(args.clone()).map_err(|e| DesktopError::InvalidCallChain {
             message: format!("invalid desktop tool arguments: {e}"),
-        }
-    })?;
+        })?;
     classify_parsed_input(&parsed)
 }
 
@@ -1253,9 +1244,7 @@ fn has_program_handle(granted: &[CapabilitySpec], handle: &str) -> bool {
             allowed_program_handles,
             ..
         } => allowed_program_handles.iter().any(|h| h.as_str() == handle),
-        CapabilitySpec::Delegate { delegatable, .. } => {
-            has_program_handle(delegatable, handle)
-        }
+        CapabilitySpec::Delegate { delegatable, .. } => has_program_handle(delegatable, handle),
         _ => false,
     })
 }
@@ -1368,11 +1357,12 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::AxDelta => {
-            let wid = input.window_id.as_deref().ok_or_else(|| {
-                DesktopError::InvalidCallChain {
+            let wid = input
+                .window_id
+                .as_deref()
+                .ok_or_else(|| DesktopError::InvalidCallChain {
                     message: "`ax_delta` requires `window_id`".to_owned(),
-                }
-            })?;
+                })?;
             let delta = sup.observe_ax_delta(wid, input.baseline.as_deref())?;
             let summary = delta.delta.render_compact_summary();
             Ok(ToolOutput {
@@ -1383,16 +1373,18 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Expect => {
-            let wid = input.window_id.as_deref().ok_or_else(|| {
-                DesktopError::InvalidCallChain {
+            let wid = input
+                .window_id
+                .as_deref()
+                .ok_or_else(|| DesktopError::InvalidCallChain {
                     message: "`expect` requires `window_id`".to_owned(),
-                }
-            })?;
-            let cond = input.expect.as_ref().ok_or_else(|| {
-                DesktopError::InvalidCallChain {
+                })?;
+            let cond = input
+                .expect
+                .as_ref()
+                .ok_or_else(|| DesktopError::InvalidCallChain {
                     message: "`expect` action requires an `expect` condition object".to_owned(),
-                }
-            })?;
+                })?;
             sup.expect(wid, cond)?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
@@ -1404,11 +1396,12 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Call => {
-            let chain = input.chain.as_deref().ok_or_else(|| {
-                DesktopError::InvalidCallChain {
+            let chain = input
+                .chain
+                .as_deref()
+                .ok_or_else(|| DesktopError::InvalidCallChain {
                     message: "`call` requires `chain`".to_owned(),
-                }
-            })?;
+                })?;
             let val = sup.execute_call_chain(chain, input.owner_epoch)?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
@@ -1420,9 +1413,11 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Gesture => {
-            let g = input.gesture.ok_or_else(|| DesktopError::InvalidCallChain {
-                message: "`gesture` action requires `gesture` object".to_owned(),
-            })?;
+            let g = input
+                .gesture
+                .ok_or_else(|| DesktopError::InvalidCallChain {
+                    message: "`gesture` action requires `gesture` object".to_owned(),
+                })?;
             let receipt = sup.gesture(input.window_id.as_deref(), g, input.owner_epoch)?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
@@ -1437,11 +1432,12 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Keys => {
-            let chord = input.chord.as_deref().ok_or_else(|| {
-                DesktopError::InvalidKeychord {
+            let chord = input
+                .chord
+                .as_deref()
+                .ok_or_else(|| DesktopError::InvalidKeychord {
                     message: "`keys` action requires `chord` string".to_owned(),
-                }
-            })?;
+                })?;
             let parsed = sup.keys(input.window_id.as_deref(), chord, input.owner_epoch)?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
@@ -1453,11 +1449,12 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Type => {
-            let txt = input.text.as_deref().ok_or_else(|| {
-                DesktopError::InvalidCallChain {
+            let txt = input
+                .text
+                .as_deref()
+                .ok_or_else(|| DesktopError::InvalidCallChain {
                     message: "`type` action requires `text` string".to_owned(),
-                }
-            })?;
+                })?;
             sup.type_text(input.window_id.as_deref(), txt, input.owner_epoch)?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
@@ -1469,11 +1466,12 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Paste => {
-            let txt = input.text.as_deref().ok_or_else(|| {
-                DesktopError::InvalidCallChain {
+            let txt = input
+                .text
+                .as_deref()
+                .ok_or_else(|| DesktopError::InvalidCallChain {
                     message: "`paste` action requires `text` string".to_owned(),
-                }
-            })?;
+                })?;
             sup.paste(input.window_id.as_deref(), txt, input.owner_epoch)?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
@@ -1485,9 +1483,11 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Act => {
-            let wid = input.window_id.ok_or_else(|| DesktopError::InvalidCallChain {
-                message: "`act` action requires `window_id`".to_owned(),
-            })?;
+            let wid = input
+                .window_id
+                .ok_or_else(|| DesktopError::InvalidCallChain {
+                    message: "`act` action requires `window_id`".to_owned(),
+                })?;
             let target = input.target.ok_or_else(|| DesktopError::InvalidCallChain {
                 message: "`act` action requires `target` AX ref or control title".to_owned(),
             })?;
@@ -1601,8 +1601,8 @@ impl<B: DesktopBackend + 'static> Tool for DesktopObserveTool<B> {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled("desktop_observe cancelled".to_owned()));
         }
-        let input: DesktopToolInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
+        let input: DesktopToolInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| {
                 SdkError::InvalidArgument(format!("invalid desktop_observe arguments: {e}"))
             })?;
         let authority = classify_parsed_input(&input)?;
@@ -1677,8 +1677,8 @@ impl<B: DesktopBackend + 'static> Tool for DesktopActTool<B> {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled("desktop_act cancelled".to_owned()));
         }
-        let input: DesktopToolInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
+        let input: DesktopToolInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| {
                 SdkError::InvalidArgument(format!("invalid desktop_act arguments: {e}"))
             })?;
         // Always require explicit `desktop-act` capability on `DesktopActTool`!
@@ -1764,8 +1764,8 @@ impl<B: DesktopBackend + 'static> Tool for DesktopTool<B> {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled("desktop tool cancelled".to_owned()));
         }
-        let input: DesktopToolInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
+        let input: DesktopToolInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| {
                 SdkError::InvalidArgument(format!("invalid desktop tool arguments: {e}"))
             })?;
         let authority = classify_parsed_input(&input)?;

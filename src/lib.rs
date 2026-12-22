@@ -24,38 +24,37 @@ pub mod supervisor;
 pub mod types;
 pub mod virtual_linux;
 
+use std::sync::{Arc, Mutex};
+
 pub use ax_delta::{
-    compute_ax_delta, AxDeltaTracker, AxFocusChange, AxNodeChange, AxNodeMove, AxTreeDelta,
-    FlatAxEntry, VersionedAxDelta, AX_DELTA_WINDOW_LIMIT,
+    AX_DELTA_WINDOW_LIMIT, AxDeltaTracker, AxFocusChange, AxNodeChange, AxNodeMove, AxTreeDelta,
+    FlatAxEntry, VersionedAxDelta, compute_ax_delta,
 };
 pub use coords::{
-    downscale_rgba_frame, CoordinateTransform, DisplayMappedPoint,
-    COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH,
+    COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH, CoordinateTransform,
+    DisplayMappedPoint, downscale_rgba_frame,
 };
 pub use keys::{
-    hold_keys, is_read_only_call_chain, parse_and_validate_keychord, parse_key, parse_keys,
-    parse_modifiers, physical_key, CallChainStep, GestureSpec, KeyDirection, KeyName,
-    KeychordPolicy, Modifiers, MouseButton, PadKey, ParsedKeychord, PhysicalKey,
+    CallChainStep, GestureSpec, KeyDirection, KeyName, KeychordPolicy, Modifiers, MouseButton,
+    PadKey, ParsedKeychord, PhysicalKey, hold_keys, is_read_only_call_chain,
+    parse_and_validate_keychord, parse_key, parse_keys, parse_modifiers, physical_key,
 };
+use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 pub use oms_sdk::Tool as ToolExecutor;
+use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use supervisor::{
-    classify_desktop_invocation, DesktopActOutcome, DesktopActRequest, DesktopActTool,
+    DESKTOP_ACT_CAPABILITY_HANDLE, DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_CAPABILITY_HANDLE,
+    DESKTOP_OBSERVE_TOOL_ID, DESKTOP_TOOL_ID, DesktopActOutcome, DesktopActRequest, DesktopActTool,
     DesktopActionAuthority, DesktopActionKind, DesktopBackend, DesktopObservationReport,
     DesktopObserveTool, DesktopScreenshot, DesktopSupervisor, DesktopSupervisorConfig, DesktopTool,
-    ExpectCondition, GestureReceipt, DESKTOP_ACT_CAPABILITY_HANDLE, DESKTOP_ACT_TOOL_ID,
-    DESKTOP_OBSERVE_CAPABILITY_HANDLE, DESKTOP_OBSERVE_TOOL_ID, DESKTOP_TOOL_ID,
+    ExpectCondition, GestureReceipt, classify_desktop_invocation,
 };
 pub use types::{
-    normalize_ax_ref, AxBounds, AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError,
-    DesktopWindow, DisplaySelector, FeatureCaps, FrontApp, ScreenState,
+    AxBounds, AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow,
+    DisplaySelector, FeatureCaps, FrontApp, ScreenState, normalize_ax_ref,
 };
 pub use virtual_linux::{VirtualDesktopEvent, VirtualLinuxDesktopBackend};
-
-use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::sync::{Arc, Mutex};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-desktop";

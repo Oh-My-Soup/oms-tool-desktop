@@ -3,34 +3,33 @@
 
 #![forbid(unsafe_code)]
 
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use base64::Engine as _;
-use oms_confinement::{probe_confinement_support, spawn_confined, ConfinementPolicy};
+use oms_confinement::{ConfinementPolicy, probe_confinement_support, spawn_confined};
 use oms_contracts::{
     ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContractSlot, LogicalCallId,
     ModuleManifest, ModuleTransport, ResourceHandleId, SchedulingClass, SessionId, ToolInvocation,
     TrustClass, TurnId,
 };
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
-    ToolExecutionContext,
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
+    default_handshake_info,
 };
 use oms_tool_desktop::{
-    classify_desktop_invocation, compute_ax_delta, hold_keys, is_read_only_call_chain,
-    module_manifest_toml, parse_and_validate_keychord, parse_key, physical_key, AxRole,
-    CallChainStep, CoordinateTransform, DesktopActRequest, DesktopError, DesktopSupervisor,
-    DesktopTool, ExpectCondition, GestureSpec, KeyDirection, KeyName, KeychordPolicy, Modifiers,
-    MouseButton, PadKey, PhysicalKey, VirtualLinuxDesktopBackend,
-    COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH,
-    DESKTOP_ACT_CAPABILITY_HANDLE, DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_CAPABILITY_HANDLE,
-    DESKTOP_OBSERVE_TOOL_ID, DESKTOP_TOOL_ID, MODULE_ID,
+    AxRole, COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH, CallChainStep,
+    CoordinateTransform, DESKTOP_ACT_CAPABILITY_HANDLE, DESKTOP_ACT_TOOL_ID,
+    DESKTOP_OBSERVE_CAPABILITY_HANDLE, DESKTOP_OBSERVE_TOOL_ID, DESKTOP_TOOL_ID, DesktopActRequest,
+    DesktopError, DesktopSupervisor, DesktopTool, ExpectCondition, GestureSpec, KeyDirection,
+    KeyName, KeychordPolicy, MODULE_ID, Modifiers, MouseButton, PadKey, PhysicalKey,
+    VirtualLinuxDesktopBackend, classify_desktop_invocation, compute_ax_delta, hold_keys,
+    is_read_only_call_chain, module_manifest_toml, parse_and_validate_keychord, parse_key,
+    physical_key,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use serde_json::{Value, json};
 
 struct NoopHostProxy;
 
@@ -143,7 +142,10 @@ fn compute_ax_delta_detects_modal_dialog_focus_shift_and_text_edit_omitting_unch
     );
 
     // Focus shift from `e5` -> `dlg-theme-input` captured explicitly
-    let fc = delta.focus_change.as_ref().expect("focus must have shifted");
+    let fc = delta
+        .focus_change
+        .as_ref()
+        .expect("focus must have shifted");
     assert_eq!(fc.previous_focused_ref.as_deref(), Some("e5"));
     assert_eq!(fc.current_focused_ref.as_deref(), Some("dlg-theme-input"));
 
@@ -232,7 +234,10 @@ fn bidirectional_coordinate_safe_scaling_2560x1440_to_1280x720_roundtrips_pointe
 
     let four_three =
         CoordinateTransform::from_native_resolution(1920, 1440).expect("4:3 transform");
-    assert_eq!((four_three.model_width, four_three.model_height), (1195, 896));
+    assert_eq!(
+        (four_three.model_width, four_three.model_height),
+        (1195, 896)
+    );
     assert!(four_three.is_coordinate_safe());
 
     // Out-of-bounds model coordinates fail closed
@@ -291,14 +296,8 @@ fn bidirectional_coordinate_safe_scaling_2560x1440_to_1280x720_roundtrips_pointe
         .expect("drag gesture");
     assert_eq!(drag_receipt.mapped_start.native_pixel_x, 200.0);
     assert_eq!(drag_receipt.mapped_start.native_pixel_y, 400.0);
-    assert_eq!(
-        drag_receipt.mapped_end.unwrap().native_pixel_x,
-        800.0
-    );
-    assert_eq!(
-        drag_receipt.mapped_end.unwrap().native_pixel_y,
-        1000.0
-    );
+    assert_eq!(drag_receipt.mapped_end.unwrap().native_pixel_x, 800.0);
+    assert_eq!(drag_receipt.mapped_end.unwrap().native_pixel_y, 1000.0);
     assert_eq!(supervisor.backend().last_pointer_native(), (800, 1000));
 
     supervisor
@@ -327,13 +326,12 @@ fn bidirectional_coordinate_safe_scaling_2560x1440_to_1280x720_roundtrips_pointe
 }
 
 #[test]
-fn secure_input_and_focused_password_text_blocks_keys_paste_type_and_unredacted_capture_fail_closed() {
+fn secure_input_and_focused_password_text_blocks_keys_paste_type_and_unredacted_capture_fail_closed()
+ {
     let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
 
     // Case 1: Focused `AxRole::PasswordText` node (polkit authentication dialog)
-    supervisor
-        .backend_mut()
-        .open_password_dialog("win-editor");
+    supervisor.backend_mut().open_password_dialog("win-editor");
 
     assert!(matches!(
         supervisor.keys(Some("win-editor"), "Return", None),
@@ -893,7 +891,10 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             .await
             .expect("confined child exits cleanly")
             .expect("wait confined");
-        assert!(status.success(), "expected clean confined exit, got {status}");
+        assert!(
+            status.success(),
+            "expected clean confined exit, got {status}"
+        );
     } else if let Some(mut p) = plain_child {
         let status = tokio::time::timeout(Duration::from_secs(5), p.wait())
             .await
@@ -1047,7 +1048,10 @@ fn h1_gesture_blocked_fail_closed_during_secure_input_and_focused_password_text(
             None,
         )
         .expect_err("gesture drag must fail closed when OS secure_input_active is true");
-    assert!(matches!(err_os_sec, DesktopError::SecureInputBlocked { .. }));
+    assert!(matches!(
+        err_os_sec,
+        DesktopError::SecureInputBlocked { .. }
+    ));
     assert!(
         supervisor.backend().recorded_events().is_empty(),
         "no pointer event may reach backend during OS secure input"
@@ -1103,8 +1107,8 @@ fn l1_destructive_keychords_blocked_even_with_extra_modifiers() {
 #[test]
 fn h30_compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate_mapping() {
     use oms_compaction_kernel::{
-        fit_capture_dimensions, fit_standard_capture_dimensions, map_model_point_to_native,
-        MAX_CAPTURE_H, MAX_CAPTURE_W,
+        MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dimensions, fit_standard_capture_dimensions,
+        map_model_point_to_native,
     };
 
     // 1. Constants are bound directly to the Verus-verified `oms-compaction-kernel`
@@ -1129,18 +1133,23 @@ fn h30_compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate
 
         // Exact integer pixel mapping delegates directly to `oms_compaction_kernel::map_model_point_to_native`
         let (mx, my) = (t.model_width - 1, t.model_height - 1);
-        let expected_nat =
-            map_model_point_to_native(mx, my, t.model_width, t.model_height, nw, nh)
-                .expect("kernel map");
+        let expected_nat = map_model_point_to_native(mx, my, t.model_width, t.model_height, nw, nh)
+            .expect("kernel map");
         let actual_nat = t
             .model_pixel_to_native_pixel(mx, my)
             .expect("model_pixel_to_native_pixel");
         assert_eq!(actual_nat, expected_nat);
         assert!(actual_nat.0 < nw && actual_nat.1 < nh);
 
-        let expected_mod =
-            map_model_point_to_native(actual_nat.0, actual_nat.1, nw, nh, t.model_width, t.model_height)
-                .expect("kernel inverse map");
+        let expected_mod = map_model_point_to_native(
+            actual_nat.0,
+            actual_nat.1,
+            nw,
+            nh,
+            t.model_width,
+            t.model_height,
+        )
+        .expect("kernel inverse map");
         let actual_mod = t
             .native_pixel_to_model_pixel(actual_nat.0, actual_nat.1)
             .expect("native_pixel_to_model_pixel");

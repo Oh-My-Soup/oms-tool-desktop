@@ -2,9 +2,11 @@
 //! window baseline tracker (`AxDeltaTracker`), refactored N-API-free from
 //! `oh-my-soup/crates/natives/src/desktop/ax_delta.rs`.
 
-use crate::types::{AxNode, AxRole, DesktopError};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{AxNode, AxRole, DesktopError};
 
 /// Flattened projection of an [`AxNode`] at its structural tree position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +102,10 @@ impl AxTreeDelta {
     /// Render a compact minimal-token summary for multi-step computer-use turns.
     pub fn render_compact_summary(&self) -> String {
         if self.is_empty() {
-            return format!("AX delta: unchanged ({} nodes omitted)", self.unchanged_count);
+            return format!(
+                "AX delta: unchanged ({} nodes omitted)",
+                self.unchanged_count
+            );
         }
         let mut lines = Vec::new();
         if let Some(fc) = &self.focus_change {
@@ -138,7 +143,10 @@ impl AxTreeDelta {
                 mv.ax_ref, mv.old_parent_ref, mv.old_index, mv.new_parent_ref, mv.new_index
             ));
         }
-        lines.push(format!("(omitted {} unchanged nodes)", self.unchanged_count));
+        lines.push(format!(
+            "(omitted {} unchanged nodes)",
+            self.unchanged_count
+        ));
         lines.join("\n")
     }
 }

@@ -3,9 +3,10 @@
 //! extracted N-API-free from `oh-my-soup/crates/natives/src/desktop/keys.rs` and
 //! `packages/coding-agent/src/tools/computer/call.ts`.
 
-use crate::types::DesktopError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::types::DesktopError;
 
 /// Canonical keyboard key identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -568,25 +569,10 @@ fn desktop_method_policy(method: &str) -> Option<CallPolicy> {
         | "focusedElement"
         | "ref"
         | "clipboard.read" => Some(CallPolicy::Read),
-        "systemAudio.record"
-        | "systemAudio.stop"
-        | "dismissCanvas"
-        | "apps.open"
-        | "control.acquire"
-        | "control.release"
-        | "holdKeys"
-        | "holdMouse"
-        | "click"
-        | "doubleClick"
-        | "double_click"
-        | "move"
-        | "drag"
-        | "scroll"
-        | "type"
-        | "press"
-        | "keys"
-        | "paste"
-        | "clipboard.write" => Some(CallPolicy::Exec),
+        "systemAudio.record" | "systemAudio.stop" | "dismissCanvas" | "apps.open"
+        | "control.acquire" | "control.release" | "holdKeys" | "holdMouse" | "click"
+        | "doubleClick" | "double_click" | "move" | "drag" | "scroll" | "type" | "press"
+        | "keys" | "paste" | "clipboard.write" => Some(CallPolicy::Exec),
         _ => None,
     }
 }
@@ -606,12 +592,28 @@ fn window_method_policy(method: &str) -> Option<CallPolicy> {
         "captureScoped" | "frames" | "canvases" | "renderCanvas" | "canvasBasis" | "axDelta"
         | "ax_delta" | "viewerScreenshot" | "observe" | "screenshot" | "zoom" | "ax" | "find"
         | "ref" => Some(CallPolicy::Read),
-        "canvas" | "presentCanvas" | "gesture" | "startGesture" | "advanceGesture"
-        | "refreshGesture" | "finishGesture" | "paste" | "menu.items" | "menu.select"
-        | "bringToCurrentSpace" | "holdKeys" | "holdMouse" | "click" | "doubleClick"
-        | "double_click" | "move" | "drag" | "scroll" | "type" | "press" | "raise" => {
-            Some(CallPolicy::Exec)
-        }
+        "canvas"
+        | "presentCanvas"
+        | "gesture"
+        | "startGesture"
+        | "advanceGesture"
+        | "refreshGesture"
+        | "finishGesture"
+        | "paste"
+        | "menu.items"
+        | "menu.select"
+        | "bringToCurrentSpace"
+        | "holdKeys"
+        | "holdMouse"
+        | "click"
+        | "doubleClick"
+        | "double_click"
+        | "move"
+        | "drag"
+        | "scroll"
+        | "type"
+        | "press"
+        | "raise" => Some(CallPolicy::Exec),
         _ => None,
     }
 }
@@ -655,21 +657,21 @@ pub fn is_read_only_call_chain(chain: &[CallChainStep]) -> Result<bool, DesktopE
 
     let step = &chain[1];
     let hop_policy = match root.method.as_str() {
-        "window" => window_method_policy(&step.method).ok_or_else(|| {
-            DesktopError::InvalidCallChain {
+        "window" => {
+            window_method_policy(&step.method).ok_or_else(|| DesktopError::InvalidCallChain {
                 message: format!("unknown window handle method `{}`", step.method),
-            }
-        })?,
-        "display" => display_method_policy(&step.method).ok_or_else(|| {
-            DesktopError::InvalidCallChain {
+            })?
+        }
+        "display" => {
+            display_method_policy(&step.method).ok_or_else(|| DesktopError::InvalidCallChain {
                 message: format!("unknown display handle method `{}`", step.method),
-            }
-        })?,
-        "ref" => element_method_policy(&step.method).ok_or_else(|| {
-            DesktopError::InvalidCallChain {
+            })?
+        }
+        "ref" => {
+            element_method_policy(&step.method).ok_or_else(|| DesktopError::InvalidCallChain {
                 message: format!("unknown AX element handle method `{}`", step.method),
-            }
-        })?,
+            })?
+        }
         other => {
             return Err(DesktopError::InvalidCallChain {
                 message: format!(

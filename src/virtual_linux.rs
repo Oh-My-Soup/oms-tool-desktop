@@ -3,15 +3,19 @@
 //! windows, modal dialogs, `sudo`/polkit `PasswordText` prompts, and RGBA frame buffers)
 //! for headless CI and Linux servers without an active `$DISPLAY`.
 
-use crate::coords::DisplayMappedPoint;
-use crate::keys::{GestureSpec, ParsedKeychord};
-use crate::supervisor::DesktopBackend;
-use crate::types::{
-    AxBounds, AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow,
-    FeatureCaps, FrontApp, ScreenState,
-};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    coords::DisplayMappedPoint,
+    keys::{GestureSpec, ParsedKeychord},
+    supervisor::DesktopBackend,
+    types::{
+        AxBounds, AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow,
+        FeatureCaps, FrontApp, ScreenState,
+    },
+};
 
 /// Recorded input/mutation audit event on [`VirtualLinuxDesktopBackend`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -372,7 +376,12 @@ impl VirtualLinuxDesktopBackend {
     }
 
     /// Close a simulated modal dialog by its `dialog_ref` and restore focus to `restore_focus_ref`.
-    pub fn close_dialog(&mut self, window_id: &str, dialog_ref: &str, restore_focus_ref: Option<&str>) {
+    pub fn close_dialog(
+        &mut self,
+        window_id: &str,
+        dialog_ref: &str,
+        restore_focus_ref: Option<&str>,
+    ) {
         if let Some(roots) = self.ax_trees.get_mut(window_id) {
             for root in roots.iter_mut() {
                 root.children.retain(|c| c.ax_ref != dialog_ref);
@@ -386,12 +395,12 @@ impl VirtualLinuxDesktopBackend {
     /// Focus a specific `AxNode` inside `window_id`, clearing previous focus in that window.
     pub fn focus_ax_node(&mut self, window_id: &str, target_ref: &str) -> Result<(), DesktopError> {
         self.clear_all_focus_in_window(window_id);
-        let roots = self
-            .ax_trees
-            .get_mut(window_id)
-            .ok_or_else(|| DesktopError::WindowNotFound {
-                window_id: window_id.to_owned(),
-            })?;
+        let roots =
+            self.ax_trees
+                .get_mut(window_id)
+                .ok_or_else(|| DesktopError::WindowNotFound {
+                    window_id: window_id.to_owned(),
+                })?;
         for root in roots {
             if let Some(node) = root.find_by_ref_mut(target_ref) {
                 node.focused = true;
@@ -428,16 +437,12 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
     }
 
     fn front_app(&self) -> Result<Option<FrontApp>, DesktopError> {
-        Ok(self
-            .windows
-            .iter()
-            .find(|w| w.focused)
-            .map(|w| FrontApp {
-                app: w.app.clone(),
-                pid: w.pid,
-                window_id: Some(w.id.clone()),
-                title: Some(w.title.clone()),
-            }))
+        Ok(self.windows.iter().find(|w| w.focused).map(|w| FrontApp {
+            app: w.app.clone(),
+            pid: w.pid,
+            window_id: Some(w.id.clone()),
+            title: Some(w.title.clone()),
+        }))
     }
 
     fn feature_caps(&self) -> Result<FeatureCaps, DesktopError> {
@@ -482,7 +487,10 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
             })
     }
 
-    fn capture_raw_frame(&self, display_id: Option<&str>) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
+    fn capture_raw_frame(
+        &self,
+        display_id: Option<&str>,
+    ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
         let disp = match display_id {
             Some(id) => self
                 .displays
@@ -492,16 +500,15 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
                 .ok_or_else(|| DesktopError::InvalidCoordinate {
                     message: format!("display `{id}` not found"),
                 })?,
-            None => self
-                .displays
-                .first()
-                .cloned()
-                .ok_or_else(|| DesktopError::Backend("no virtual displays configured".to_owned()))?,
+            None => self.displays.first().cloned().ok_or_else(|| {
+                DesktopError::Backend("no virtual displays configured".to_owned())
+            })?,
         };
 
         // Render a deterministic synthetic desktop buffer at native physical resolution (e.g. 2560x1440):
         // dark slate background + window rectangles + cursor marker at `last_pointer_native`.
-        let mut frame = CapturedFrame::solid(disp.pixel_width, disp.pixel_height, [24, 30, 42, 255])?;
+        let mut frame =
+            CapturedFrame::solid(disp.pixel_width, disp.pixel_height, [24, 30, 42, 255])?;
         let scale = disp.scale;
         let fw = disp.pixel_width as usize;
         let fh = disp.pixel_height as usize;
@@ -509,8 +516,10 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
         for win in &self.windows {
             let x0 = ((f64::from(win.x.max(0)) * scale).round() as usize).min(fw);
             let y0 = ((f64::from(win.y.max(0)) * scale).round() as usize).min(fh);
-            let x1 = ((f64::from(win.x.max(0) + win.width as i32) * scale).round() as usize).min(fw);
-            let y1 = ((f64::from(win.y.max(0) + win.height as i32) * scale).round() as usize).min(fh);
+            let x1 =
+                ((f64::from(win.x.max(0) + win.width as i32) * scale).round() as usize).min(fw);
+            let y1 =
+                ((f64::from(win.y.max(0) + win.height as i32) * scale).round() as usize).min(fh);
             let color: [u8; 4] = if win.focused {
                 [56, 74, 112, 255]
             } else {
@@ -578,9 +587,12 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
         window_id: Option<&str>,
         text: &str,
     ) -> Result<(), DesktopError> {
-        let target_win = window_id
-            .map(str::to_owned)
-            .or_else(|| self.windows.iter().find(|w| w.focused).map(|w| w.id.clone()));
+        let target_win = window_id.map(str::to_owned).or_else(|| {
+            self.windows
+                .iter()
+                .find(|w| w.focused)
+                .map(|w| w.id.clone())
+        });
         if let Some(wid) = &target_win {
             if let Some(roots) = self.ax_trees.get_mut(wid) {
                 append_to_focused_node(roots, text);
@@ -593,14 +605,13 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
         Ok(())
     }
 
-    fn dispatch_paste(
-        &mut self,
-        window_id: Option<&str>,
-        text: &str,
-    ) -> Result<(), DesktopError> {
-        let target_win = window_id
-            .map(str::to_owned)
-            .or_else(|| self.windows.iter().find(|w| w.focused).map(|w| w.id.clone()));
+    fn dispatch_paste(&mut self, window_id: Option<&str>, text: &str) -> Result<(), DesktopError> {
+        let target_win = window_id.map(str::to_owned).or_else(|| {
+            self.windows
+                .iter()
+                .find(|w| w.focused)
+                .map(|w| w.id.clone())
+        });
         if let Some(wid) = &target_win {
             if let Some(roots) = self.ax_trees.get_mut(wid) {
                 append_to_focused_node(roots, text);
@@ -623,12 +634,12 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
         // Simulate deterministic UI transitions on the standard editor window so `act` + `expect`
         // and `compute_ax_delta` tests can observe real state transitions!
         let open_settings_modal = {
-            let roots = self
-                .ax_trees
-                .get_mut(window_id)
-                .ok_or_else(|| DesktopError::WindowNotFound {
-                    window_id: window_id.to_owned(),
-                })?;
+            let roots =
+                self.ax_trees
+                    .get_mut(window_id)
+                    .ok_or_else(|| DesktopError::WindowNotFound {
+                        window_id: window_id.to_owned(),
+                    })?;
 
             let mut target_found = false;
             let mut should_open_settings = false;

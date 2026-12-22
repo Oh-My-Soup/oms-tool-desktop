@@ -2,11 +2,11 @@
 //! RGBA/PNG Frame, and Error domain types extracted from `oh-my-soup/crates/natives/src/desktop/`
 //! (RFC-0001 v5 §4.3, §4.4 Slot 3, §6.2).
 
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use std::io::Write;
+
+use flate2::{Compression, write::ZlibEncoder};
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use thiserror::Error;
 
 /// Typed errors returned by `oms-tool-desktop` components.
@@ -17,7 +17,9 @@ pub enum DesktopError {
     SecureInputBlocked { operation: String, reason: String },
 
     /// User physical takeover is active, fencing out mutating agent operations until released by a new owner epoch.
-    #[error("[UserTakeoverActive] desktop mutation refused at takeover_epoch={takeover_epoch} (caller_epoch={requested_epoch}): {reason}")]
+    #[error(
+        "[UserTakeoverActive] desktop mutation refused at takeover_epoch={takeover_epoch} (caller_epoch={requested_epoch}): {reason}"
+    )]
     UserTakeoverActive {
         takeover_epoch: u64,
         requested_epoch: u64,
@@ -25,7 +27,9 @@ pub enum DesktopError {
     },
 
     /// Caller presented a stale or non-monotonic owner lease epoch.
-    #[error("[StaleOwnerLease] stale turn-owner epoch {actual_epoch} (current owner_epoch={expected_epoch})")]
+    #[error(
+        "[StaleOwnerLease] stale turn-owner epoch {actual_epoch} (current owner_epoch={expected_epoch})"
+    )]
     StaleOwnerLease {
         expected_epoch: u64,
         actual_epoch: u64,
@@ -409,11 +413,7 @@ impl AxNode {
                 return Some(deep);
             }
         }
-        if self.focused {
-            Some(self)
-        } else {
-            None
-        }
+        if self.focused { Some(self) } else { None }
     }
 
     /// Returns `Some(&AxNode)` if any focused node in this subtree is a `PasswordText` role
@@ -518,11 +518,12 @@ impl CapturedFrame {
             .ok_or_else(|| DesktopError::InvalidCoordinate {
                 message: "frame pixel count overflowed".to_owned(),
             })?;
-        let byte_len = pixel_count.checked_mul(4).ok_or_else(|| {
-            DesktopError::InvalidCoordinate {
-                message: "frame byte size overflowed".to_owned(),
-            }
-        })?;
+        let byte_len =
+            pixel_count
+                .checked_mul(4)
+                .ok_or_else(|| DesktopError::InvalidCoordinate {
+                    message: "frame byte size overflowed".to_owned(),
+                })?;
         let mut rgba = Vec::with_capacity(byte_len);
         for _ in 0..pixel_count {
             rgba.extend_from_slice(&rgba_pixel);

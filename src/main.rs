@@ -3,13 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::{env, process::ExitCode, time::Duration};
+
 use oms_contracts::ConnectionEpoch;
 use oms_tool_desktop::{
-    serve_tool_stdio, DesktopSupervisorConfig, KeychordPolicy, VirtualLinuxDesktopBackend,
+    DesktopSupervisorConfig, KeychordPolicy, VirtualLinuxDesktopBackend, serve_tool_stdio,
 };
-use std::env;
-use std::process::ExitCode;
-use std::time::Duration;
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,

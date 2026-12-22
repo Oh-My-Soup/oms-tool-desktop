@@ -4,12 +4,13 @@
 //! (matching upstream `packages/coding-agent/src/tools/computer.ts` lines 40–57 and
 //! `crates/natives/src/desktop/frame.rs`).
 
-use crate::types::{CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow};
 use oms_compaction_kernel::{
-    fit_capture_dimensions, fit_standard_capture_dimensions, map_model_point_to_native,
-    CompactionKernelError, MAX_CAPTURE_H, MAX_CAPTURE_W,
+    CompactionKernelError, MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dimensions,
+    fit_standard_capture_dimensions, map_model_point_to_native,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::types::{CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow};
 
 /// Empirically verified maximum model-visible screenshot width preserving 1:1 coordinate fidelity
 /// (sourced directly from Verus-verified [`oms_compaction_kernel::MAX_CAPTURE_W`]).
@@ -77,8 +78,8 @@ fn project_point_verified(
     let fy = y - f64::from(iy);
 
     // Execute Verus-verified overflow-free `u64` integer projection `floor((i * dst) / src)`.
-    let (base_x, base_y) = map_model_point_to_native(ix, iy, src_w, src_h, dst_w, dst_h)
-        .map_err(map_kernel_error)?;
+    let (base_x, base_y) =
+        map_model_point_to_native(ix, iy, src_w, src_h, dst_w, dst_h).map_err(map_kernel_error)?;
 
     // Exact widened `u64` remainder (`u32::MAX * u32::MAX < u64::MAX`, zero overflow):
     // `((ix + f) * dst) / src = base + (rem + f * dst) / src`.
@@ -88,15 +89,13 @@ fn project_point_verified(
     let px = if rem_x == 0 && fx == 0.0 {
         f64::from(base_x)
     } else {
-        let raw =
-            f64::from(base_x) + (rem_x as f64 + fx * f64::from(dst_w)) / f64::from(src_w);
+        let raw = f64::from(base_x) + (rem_x as f64 + fx * f64::from(dst_w)) / f64::from(src_w);
         clamp_strictly_below(raw, dst_w)
     };
     let py = if rem_y == 0 && fy == 0.0 {
         f64::from(base_y)
     } else {
-        let raw =
-            f64::from(base_y) + (rem_y as f64 + fy * f64::from(dst_h)) / f64::from(src_h);
+        let raw = f64::from(base_y) + (rem_y as f64 + fy * f64::from(dst_h)) / f64::from(src_h);
         clamp_strictly_below(raw, dst_h)
     };
 
