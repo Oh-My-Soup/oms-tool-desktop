@@ -49,6 +49,12 @@ fn clamp_strictly_below(val: f64, upper: u32) -> f64 {
 /// using the Verus-verified overflow-free integer projection
 /// [`oms_compaction_kernel::map_model_point_to_native`] for the base pixel quotient and widened
 /// `u64` exact rational remainder + sub-pixel offset preservation.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "x and y are checked to lie in [0, u32 source size) before flooring; remainders are below a u32 divisor, so exact in f64"
+)]
 fn project_point_verified(
     x: f64,
     y: f64,
@@ -134,7 +140,10 @@ pub struct CoordinateTransform {
 impl CoordinateTransform {
     /// Construct a coordinate-safe transform bounded by `(max_width, max_height)` (never upscaling),
     /// using the Verus-verified overflow-free `oms-compaction-kernel` capture dimension fitter.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public constructor signature used by other crates"
+    )]
     pub fn new(
         native_pixel_width: u32,
         native_pixel_height: u32,
@@ -208,6 +217,11 @@ impl CoordinateTransform {
                 message: format!("invalid display dpi_scale `{dpi_scale}`"),
             });
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "value is clamped to [1, u32::MAX] and dpi_scale is finite"
+        )]
         let px_w = if window.width == 0 {
             0
         } else {
@@ -215,6 +229,11 @@ impl CoordinateTransform {
                 .round()
                 .clamp(1.0, f64::from(u32::MAX)) as u32
         };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "value is clamped to [1, u32::MAX] and dpi_scale is finite"
+        )]
         let px_h = if window.height == 0 {
             0
         } else {
@@ -390,6 +409,12 @@ impl CoordinateTransform {
 
 /// Downscale a native [`CapturedFrame`] into the coordinate-safe `(max_width, max_height)` box
 /// using deterministic area/bilinear resampling in 100% safe Rust.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "indices derive from u32 frame dimensions and are exact in f64; sample coordinates and channel values are clamped non-negative before casting"
+)]
 pub fn downscale_rgba_frame(
     source: &CapturedFrame,
     transform: &CoordinateTransform,
@@ -435,35 +460,45 @@ pub fn downscale_rgba_frame(
         })?;
     let mut dst_rgba = vec![0u8; dst_len];
 
-    for dy in 0..out_h {
-        let sy_center = ((dy as f64 + 0.5) * (src_h as f64) / (out_h as f64) - 0.5)
-            .clamp(0.0, (src_h - 1) as f64);
-        let y0 = sy_center.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = sy_center - (y0 as f64);
+    let source_pixel = |offset: usize| {
+        source
+            .rgba
+            .get(offset..)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .ok_or_else(|| DesktopError::InvalidCoordinate {
+                message: "source frame buffer is shorter than its dimensions".to_owned(),
+            })
+    };
 
-        for dx in 0..out_w {
-            let sx_center = ((dx as f64 + 0.5) * (src_w as f64) / (out_w as f64) - 0.5)
+    for (dy, dst_row) in dst_rgba.chunks_exact_mut(out_w * 4).enumerate() {
+        let source_row = ((dy as f64 + 0.5) * (src_h as f64) / (out_h as f64) - 0.5)
+            .clamp(0.0, (src_h - 1) as f64);
+        let y0 = source_row.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = source_row - (y0 as f64);
+
+        for (dx, dst_pixel) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let source_col = ((dx as f64 + 0.5) * (src_w as f64) / (out_w as f64) - 0.5)
                 .clamp(0.0, (src_w - 1) as f64);
-            let x0 = sx_center.floor() as usize;
+            let x0 = source_col.floor() as usize;
             let x1 = (x0 + 1).min(src_w - 1);
-            let wx = sx_center - (x0 as f64);
+            let wx = source_col - (x0 as f64);
 
             let idx00 = (y0 * src_w + x0) * 4;
             let idx10 = (y0 * src_w + x1) * 4;
             let idx01 = (y1 * src_w + x0) * 4;
             let idx11 = (y1 * src_w + x1) * 4;
-            let dst_idx = (dy * out_w + dx) * 4;
 
-            for c in 0..4 {
-                let p00 = f64::from(source.rgba[idx00 + c]);
-                let p10 = f64::from(source.rgba[idx10 + c]);
-                let p01 = f64::from(source.rgba[idx01 + c]);
-                let p11 = f64::from(source.rgba[idx11 + c]);
-                let top = p00 * (1.0 - wx) + p10 * wx;
-                let bot = p01 * (1.0 - wx) + p11 * wx;
-                let val = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-                dst_rgba[dst_idx + c] = val;
+            let channels = dst_pixel
+                .iter_mut()
+                .zip(source_pixel(idx00)?)
+                .zip(source_pixel(idx10)?)
+                .zip(source_pixel(idx01)?)
+                .zip(source_pixel(idx11)?);
+            for ((((out, &c00), &c10), &c01), &c11) in channels {
+                let top = f64::from(c00) * (1.0 - wx) + f64::from(c10) * wx;
+                let bot = f64::from(c01) * (1.0 - wx) + f64::from(c11) * wx;
+                *out = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
             }
         }
     }

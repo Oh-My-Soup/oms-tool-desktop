@@ -1,5 +1,5 @@
 //! Deterministic pure-Rust `VirtualLinuxDesktopBackend` simulating a multi-window
-//! X11/Wayland + AT-SPI2 desktop environment (`2560x1440` HiDPI display, editor + terminal
+//! X11/Wayland + AT-SPI2 desktop environment (`2560x1440` `HiDPI` display, editor + terminal
 //! windows, modal dialogs, `sudo`/polkit `PasswordText` prompts, and RGBA frame buffers)
 //! for headless CI and Linux servers without an active `$DISPLAY`.
 
@@ -384,10 +384,14 @@ impl VirtualLinuxDesktopBackend {
     ) {
         if let Some(roots) = self.ax_trees.get_mut(window_id) {
             for root in roots.iter_mut() {
-                root.children.retain(|c| c.ax_ref != dialog_ref);
+                root.children.retain(|child| child.ax_ref != dialog_ref);
             }
         }
         if let Some(focus_ref) = restore_focus_ref {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "restoring focus is best effort; the dialog is already closed"
+            )]
             let _ = self.focus_ax_node(window_id, focus_ref);
         }
     }
@@ -415,13 +419,13 @@ impl VirtualLinuxDesktopBackend {
     fn clear_all_focus_in_window(&mut self, window_id: &str) {
         fn clear(node: &mut AxNode) {
             node.focused = false;
-            for c in &mut node.children {
-                clear(c);
+            for child in &mut node.children {
+                clear(child);
             }
         }
         if let Some(roots) = self.ax_trees.get_mut(window_id) {
-            for r in roots {
-                clear(r);
+            for root in roots {
+                clear(root);
             }
         }
     }
@@ -446,7 +450,7 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
     }
 
     fn feature_caps(&self) -> Result<FeatureCaps, DesktopError> {
-        let primary_scale = self.displays.first().map(|d| d.scale).unwrap_or(1.0);
+        let primary_scale = self.displays.first().map_or(1.0, |display| display.scale);
         Ok(FeatureCaps {
             backend: "virtual-linux".to_owned(),
             display_server: Some("wayland+atspi2-sim".to_owned()),
@@ -487,6 +491,12 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
             })
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "window geometry is the small fixed set built by the constructor; pixel coordinates are non-negative and clamped to the frame"
+    )]
     fn capture_raw_frame(
         &self,
         display_id: Option<&str>,
@@ -495,7 +505,7 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
             Some(id) => self
                 .displays
                 .iter()
-                .find(|d| d.id == id)
+                .find(|display| display.id == id)
                 .cloned()
                 .ok_or_else(|| DesktopError::InvalidCoordinate {
                     message: format!("display `{id}` not found"),
@@ -531,6 +541,10 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
                 let row_off = py * fw * 4;
                 for px in x0..x1 {
                     let idx = row_off + px * 4;
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "px < fw and py < fh, and the frame holds fw * fh * 4 bytes"
+                    )]
                     frame.rgba[idx..idx + 4].copy_from_slice(&color);
                 }
             }
@@ -542,6 +556,10 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
         for py in cy.saturating_sub(1)..=(cy + 1).min(fh.saturating_sub(1)) {
             for px in cx.saturating_sub(1)..=(cx + 1).min(fw.saturating_sub(1)) {
                 let idx = (py * fw + px) * 4;
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "px <= fw - 1 and py <= fh - 1 of a non-empty fw * fh * 4 byte frame"
+                )]
                 frame.rgba[idx..idx + 4].copy_from_slice(&[255, 96, 64, 255]);
             }
         }
@@ -549,6 +567,11 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
         Ok((disp, frame))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "mapped native pixels lie inside a u32 sized frame and are clamped non-negative"
+    )]
     fn dispatch_gesture(
         &mut self,
         window_id: Option<&str>,
@@ -659,10 +682,8 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
                         "focus" => {
                             node.focused = true;
                         }
-                        "press" => {
-                            if node.title.as_deref() == Some("Open Settings") {
-                                should_open_settings = true;
-                            }
+                        "press" if node.title.as_deref() == Some("Open Settings") => {
+                            should_open_settings = true;
                         }
                         _ => {}
                     }

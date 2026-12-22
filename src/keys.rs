@@ -68,6 +68,10 @@ impl KeyName {
 
 /// Active modifier state bitmask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized modifier flags, one per modifier key"
+)]
 pub struct Modifiers {
     pub ctrl: bool,
     pub alt: bool,
@@ -239,10 +243,14 @@ fn unknown_key_message(value: &str) -> String {
     }
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b_chars: Vec<char> = b.chars().collect();
+#[expect(
+    clippy::indexing_slicing,
+    reason = "row has b_chars.len() + 1 cells and j < b_chars.len()"
+)]
+fn edit_distance(wanted: &str, candidate: &str) -> usize {
+    let b_chars: Vec<char> = candidate.chars().collect();
     let mut row: Vec<usize> = (0..=b_chars.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
+    for (i, ca) in wanted.chars().enumerate() {
         let mut diag = row[0];
         row[0] = i + 1;
         for (j, &cb) in b_chars.iter().enumerate() {
@@ -274,19 +282,17 @@ pub fn physical_key(value: &str) -> Result<PhysicalKey, DesktopError> {
     }
     if let Some(tail) = ["numpad", "keypad", "kp"]
         .iter()
-        .find_map(|p| name.strip_prefix(p))
+        .find_map(|prefix| name.strip_prefix(prefix))
     {
-        let pad = match tail.trim_start_matches(['_', ' ']) {
-            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
-                PadKey::Digit(d.as_bytes()[0] - b'0')
-            }
-            "enter" | "return" => PadKey::Enter,
-            "add" | "plus" | "+" => PadKey::Add,
-            "subtract" | "minus" | "-" => PadKey::Subtract,
-            "multiply" | "*" => PadKey::Multiply,
-            "divide" | "/" => PadKey::Divide,
-            "decimal" | "period" | "." => PadKey::Decimal,
-            "equal" | "=" => PadKey::Equal,
+        let pad = match tail.trim_start_matches(['_', ' ']).as_bytes() {
+            &[digit] if digit.is_ascii_digit() => PadKey::Digit(digit - b'0'),
+            b"enter" | b"return" => PadKey::Enter,
+            b"add" | b"plus" | b"+" => PadKey::Add,
+            b"subtract" | b"minus" | b"-" => PadKey::Subtract,
+            b"multiply" | b"*" => PadKey::Multiply,
+            b"divide" | b"/" => PadKey::Divide,
+            b"decimal" | b"period" | b"." => PadKey::Decimal,
+            b"equal" | b"=" => PadKey::Equal,
             _ => {
                 return Err(DesktopError::InvalidKeychord {
                     message: format!("unknown keypad key `{value}`"),
@@ -382,9 +388,9 @@ fn check_destructive_keychord(
     // Guard `Ctrl+Alt+Delete` & `Ctrl+Alt+Backspace` & Linux VT switch `Ctrl+Alt+F1..F12`
     // regardless of extra modifiers (e.g. `Ctrl+Alt+Shift+Delete`, `Ctrl+Alt+Meta+Delete`).
     if modifiers.ctrl && modifiers.alt {
-        let hits_system_trap = keys.iter().any(|k| {
+        let hits_system_trap = keys.iter().any(|key| {
             matches!(
-                k,
+                key,
                 KeyName::Delete
                     | KeyName::Backspace
                     | KeyName::F1
@@ -414,9 +420,9 @@ fn check_destructive_keychord(
 /// Parse a sequence of key strings into flat [`KeyName`] tokens.
 pub fn parse_keys(keys: &[String]) -> Result<Vec<KeyName>, DesktopError> {
     let mut out = Vec::new();
-    for k in keys {
+    for chord in keys {
         let parsed = parse_and_validate_keychord(
-            k,
+            chord,
             KeychordPolicy {
                 allow_destructive_chords: true,
             },
@@ -633,29 +639,27 @@ fn element_method_policy(method: &str) -> Option<CallPolicy> {
 /// (`Ok(true)` -> `SchedulingClass::Read`) vs mutating (`Ok(false)` -> `SchedulingClass::Exec`),
 /// faithful to `isReadOnlyComputerCall` in `packages/coding-agent/src/tools/computer/call.ts`.
 pub fn is_read_only_call_chain(chain: &[CallChainStep]) -> Result<bool, DesktopError> {
-    if chain.is_empty() {
+    let Some((root, hops)) = chain.split_first() else {
         return Err(DesktopError::InvalidCallChain {
             message: "action `call` requires a non-empty `chain`".to_owned(),
         });
-    }
-    if chain.len() > 2 {
+    };
+    if hops.len() > 1 {
         return Err(DesktopError::InvalidCallChain {
             message: "call chains support at most one handle hop (2 steps)".to_owned(),
         });
     }
 
-    let root = &chain[0];
     let Some(root_policy) = desktop_method_policy(&root.method) else {
         return Err(DesktopError::InvalidCallChain {
             message: format!("unknown desktop root method `{}`", root.method),
         });
     };
 
-    if chain.len() == 1 {
+    let Some(step) = hops.first() else {
         return Ok(root_policy == CallPolicy::Read);
-    }
+    };
 
-    let step = &chain[1];
     let hop_policy = match root.method.as_str() {
         "window" => {
             window_method_policy(&step.method).ok_or_else(|| DesktopError::InvalidCallChain {

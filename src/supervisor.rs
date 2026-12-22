@@ -23,7 +23,7 @@ use crate::{
         DisplayMappedPoint, downscale_rgba_frame,
     },
     keys::{
-        CallChainStep, GestureSpec, KeychordPolicy, MouseButton, ParsedKeychord,
+        CallChainStep, GestureSpec, KeychordPolicy, Modifiers, MouseButton, ParsedKeychord,
         is_read_only_call_chain, parse_and_validate_keychord,
     },
     types::{
@@ -321,7 +321,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                 .backend
                 .feature_caps()
                 .ok()
-                .and_then(|c| c.secure_input_app)
+                .and_then(|caps| caps.secure_input_app)
                 .unwrap_or_else(|| "system".to_owned());
             return Some(format!(
                 "backend secure keyboard entry is active (holder=`{holder}`)"
@@ -493,7 +493,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         let front_app = self.backend.front_app()?;
         let chosen_win = window_id
             .map(str::to_owned)
-            .or_else(|| front_app.as_ref().and_then(|f| f.window_id.clone()));
+            .or_else(|| front_app.as_ref().and_then(|app| app.window_id.clone()));
 
         let ax_text = match &chosen_win {
             Some(wid) => {
@@ -532,22 +532,26 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     // ========================================================================
 
     fn active_or_primary_transform(&mut self) -> Result<CoordinateTransform, DesktopError> {
-        if let Some(t) = self.last_transform {
-            return Ok(t);
+        if let Some(transform) = self.last_transform {
+            return Ok(transform);
         }
         let displays = self.backend.displays()?;
         let primary = displays
             .iter()
-            .find(|d| d.is_primary)
+            .find(|display| display.is_primary)
             .or_else(|| displays.first())
             .ok_or_else(|| DesktopError::Backend("no active display available".to_owned()))?;
-        let t = CoordinateTransform::for_display_coordinate_safe(primary)?;
-        self.last_transform = Some(t);
-        Ok(t)
+        let transform = CoordinateTransform::for_display_coordinate_safe(primary)?;
+        self.last_transform = Some(transform);
+        Ok(transform)
     }
 
     /// Dispatch a pointer gesture (`click`, `double_click`, `move`, `drag`, `scroll`), mapping
     /// model-space screenshot coordinates back to exact native physical & logical coordinates!
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature used by other crates"
+    )]
     pub fn gesture(
         &mut self,
         window_id: Option<&str>,
@@ -716,8 +720,12 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             self.check_mutation_lease(caller_epoch)?;
         }
 
-        let root = &chain[0];
-        if chain.len() == 1 {
+        let Some((root, hops)) = chain.split_first() else {
+            return Err(DesktopError::InvalidCallChain {
+                message: "action `call` requires a non-empty `chain`".to_owned(),
+            });
+        };
+        let Some(step) = hops.first() else {
             return match root.method.as_str() {
                 "capabilities" | "features" => {
                     serde_json::to_value(self.feature_caps()?).map_err(map_serde_err)
@@ -743,7 +751,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                             x,
                             y,
                             button: MouseButton::Left,
-                            modifiers: Default::default(),
+                            modifiers: Modifiers::default(),
                         },
                         caller_epoch,
                     )?;
@@ -768,9 +776,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                     message: format!("unhandled root call method `{other}`"),
                 }),
             };
-        }
+        };
 
-        let step = &chain[1];
         match root.method.as_str() {
             "window" => {
                 let win_id = extract_str_arg(&root.args, 0, "window_id")?;
@@ -805,7 +812,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                                 x,
                                 y,
                                 button: MouseButton::Left,
-                                modifiers: Default::default(),
+                                modifiers: Modifiers::default(),
                             },
                             caller_epoch,
                         )?;
@@ -930,6 +937,34 @@ fn redact_secure_ax_node(node: &mut AxNode) {
 }
 
 fn resolve_act_candidate<'a>(roots: &'a [AxNode], target: &str) -> Option<&'a AxNode> {
+    fn find_matching<'a>(
+        node: &'a AxNode,
+        needle: &str,
+        require_interactive: bool,
+    ) -> Option<&'a AxNode> {
+        let interactive_ok =
+            !require_interactive || node.role.is_interactive() || !node.actions.is_empty();
+        if interactive_ok {
+            let title_match = node
+                .title
+                .as_deref()
+                .is_some_and(|title| title.to_ascii_lowercase().contains(needle));
+            let desc_match = node
+                .description
+                .as_deref()
+                .is_some_and(|description| description.to_ascii_lowercase().contains(needle));
+            if title_match || desc_match {
+                return Some(node);
+            }
+        }
+        for child in &node.children {
+            if let Some(found) = find_matching(child, needle, require_interactive) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     let norm_ref = normalize_ax_ref(target);
     // 1. Exact `ax_ref` match
     for root in roots {
@@ -942,34 +977,6 @@ fn resolve_act_candidate<'a>(roots: &'a [AxNode], target: &str) -> Option<&'a Ax
     let needle = target.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return None;
-    }
-
-    fn find_matching<'a>(
-        node: &'a AxNode,
-        needle: &str,
-        require_interactive: bool,
-    ) -> Option<&'a AxNode> {
-        let interactive_ok =
-            !require_interactive || node.role.is_interactive() || !node.actions.is_empty();
-        if interactive_ok {
-            let title_match = node
-                .title
-                .as_deref()
-                .is_some_and(|t| t.to_ascii_lowercase().contains(needle));
-            let desc_match = node
-                .description
-                .as_deref()
-                .is_some_and(|d| d.to_ascii_lowercase().contains(needle));
-            if title_match || desc_match {
-                return Some(node);
-            }
-        }
-        for child in &node.children {
-            if let Some(found) = find_matching(child, needle, require_interactive) {
-                return Some(found);
-            }
-        }
-        None
     }
 
     for root in roots {
@@ -990,27 +997,28 @@ fn verify_expect_condition(
     condition: &ExpectCondition,
 ) -> Result<(), DesktopError> {
     fn any_node(roots: &[AxNode], pred: &dyn Fn(&AxNode) -> bool) -> bool {
-        fn walk(n: &AxNode, pred: &dyn Fn(&AxNode) -> bool) -> bool {
-            if pred(n) {
+        fn walk(node: &AxNode, pred: &dyn Fn(&AxNode) -> bool) -> bool {
+            if pred(node) {
                 return true;
             }
-            n.children.iter().any(|c| walk(c, pred))
+            node.children.iter().any(|child| walk(child, pred))
         }
-        roots.iter().any(|r| walk(r, pred))
+        roots.iter().any(|root| walk(root, pred))
     }
 
     match condition {
         ExpectCondition::TextContains { substring } => {
             let needle = substring.to_ascii_lowercase();
-            let ok = any_node(roots, &|n| {
-                n.title
+            let ok = any_node(roots, &|node| {
+                node.title
                     .as_deref()
-                    .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-                    || (!n.role.is_password()
-                        && !n.is_secure
-                        && n.value
+                    .is_some_and(|title| title.to_ascii_lowercase().contains(&needle))
+                    || (!node.role.is_password()
+                        && !node.is_secure
+                        && node
+                            .value
                             .as_deref()
-                            .is_some_and(|v| v.to_ascii_lowercase().contains(&needle)))
+                            .is_some_and(|value| value.to_ascii_lowercase().contains(&needle)))
             });
             if ok {
                 Ok(())
@@ -1022,7 +1030,7 @@ fn verify_expect_condition(
             }
         }
         ExpectCondition::NodePresent { ax_ref } => {
-            let ok = roots.iter().any(|r| r.find_by_ref(ax_ref).is_some());
+            let ok = roots.iter().any(|root| root.find_by_ref(ax_ref).is_some());
             if ok {
                 Ok(())
             } else {
@@ -1033,9 +1041,9 @@ fn verify_expect_condition(
             }
         }
         ExpectCondition::NodeFocused { ax_ref } => {
-            let found = roots.iter().find_map(|r| r.find_by_ref(ax_ref));
+            let found = roots.iter().find_map(|root| root.find_by_ref(ax_ref));
             match found {
-                Some(n) if n.focused => Ok(()),
+                Some(node) if node.focused => Ok(()),
                 Some(_) => Err(DesktopError::ExpectConditionFailed {
                     condition: condition.describe(),
                     reason: format!("AX ref `{ax_ref}` exists but is not focused"),
@@ -1047,9 +1055,9 @@ fn verify_expect_condition(
             }
         }
         ExpectCondition::ValueEquals { ax_ref, expected } => {
-            let found = roots.iter().find_map(|r| r.find_by_ref(ax_ref));
+            let found = roots.iter().find_map(|root| root.find_by_ref(ax_ref));
             match found {
-                Some(n) if n.role.is_password() || n.is_secure => {
+                Some(node) if node.role.is_password() || node.is_secure => {
                     Err(DesktopError::SecureInputBlocked {
                         operation: "expect.value_equals".to_owned(),
                         reason: format!(
@@ -1057,12 +1065,12 @@ fn verify_expect_condition(
                         ),
                     })
                 }
-                Some(n) if n.value.as_deref() == Some(expected.as_str()) => Ok(()),
-                Some(n) => Err(DesktopError::ExpectConditionFailed {
+                Some(node) if node.value.as_deref() == Some(expected.as_str()) => Ok(()),
+                Some(node) => Err(DesktopError::ExpectConditionFailed {
                     condition: condition.describe(),
                     reason: format!(
                         "AX ref `{ax_ref}` value was {:?}, expected {expected:?}",
-                        n.value
+                        node.value
                     ),
                 }),
                 None => Err(DesktopError::ExpectConditionFailed {
@@ -1109,16 +1117,24 @@ fn extract_xy_args(args: &[Value]) -> Result<(f64, f64), DesktopError> {
     Ok((x, y))
 }
 
-fn map_serde_err(e: serde_json::Error) -> DesktopError {
-    DesktopError::Backend(format!("JSON serialization failed: {e}"))
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "passed directly to map_err, which hands over the error by value"
+)]
+fn map_serde_err(error: serde_json::Error) -> DesktopError {
+    DesktopError::Backend(format!("JSON serialization failed: {error}"))
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a nibble is at most 15 and HEX has 16 entries"
+)]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
 }
@@ -1191,8 +1207,8 @@ struct DesktopToolInput {
 /// mutating (`SchedulingClass::Exec` + `ApprovalSeverity::Critical`) authority.
 pub fn classify_desktop_invocation(args: &Value) -> Result<DesktopActionAuthority, DesktopError> {
     let parsed: DesktopToolInput =
-        serde_json::from_value(args.clone()).map_err(|e| DesktopError::InvalidCallChain {
-            message: format!("invalid desktop tool arguments: {e}"),
+        serde_json::from_value(args.clone()).map_err(|error| DesktopError::InvalidCallChain {
+            message: format!("invalid desktop tool arguments: {error}"),
         })?;
     classify_parsed_input(&parsed)
 }
@@ -1243,7 +1259,9 @@ fn has_program_handle(granted: &[CapabilitySpec], handle: &str) -> bool {
         CapabilitySpec::ProcessSpawn {
             allowed_program_handles,
             ..
-        } => allowed_program_handles.iter().any(|h| h.as_str() == handle),
+        } => allowed_program_handles
+            .iter()
+            .any(|program| program.as_str() == handle),
         CapabilitySpec::Delegate { delegatable, .. } => has_program_handle(delegatable, handle),
         _ => false,
     })
@@ -1318,7 +1336,7 @@ fn execute_desktop_input<B: DesktopBackend>(
             let front = sup.front_app()?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
-                    text: format!("Front app: {:?}", front.as_ref().map(|f| &f.app)),
+                    text: format!("Front app: {:?}", front.as_ref().map(|info| &info.app)),
                 }],
                 details_json: json!({ "front_app": front }),
                 is_error: false,
@@ -1413,12 +1431,12 @@ fn execute_desktop_input<B: DesktopBackend>(
             })
         }
         DesktopActionKind::Gesture => {
-            let g = input
+            let gesture = input
                 .gesture
                 .ok_or_else(|| DesktopError::InvalidCallChain {
                     message: "`gesture` action requires `gesture` object".to_owned(),
                 })?;
-            let receipt = sup.gesture(input.window_id.as_deref(), g, input.owner_epoch)?;
+            let receipt = sup.gesture(input.window_id.as_deref(), gesture, input.owner_epoch)?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
                     text: format!(
@@ -1573,6 +1591,10 @@ impl<B: DesktopBackend> DesktopObserveTool<B> {
 
 #[async_trait]
 impl<B: DesktopBackend + 'static> Tool for DesktopObserveTool<B> {
+    #[expect(
+        clippy::expect_used,
+        reason = "the handle is a non-empty constant and descriptor() cannot return an error"
+    )]
     fn descriptor(&self) -> ToolDescriptor {
         let obs_handle = ResourceHandleId::new(DESKTOP_OBSERVE_CAPABILITY_HANDLE)
             .expect("static capability handle valid");
@@ -1602,8 +1624,8 @@ impl<B: DesktopBackend + 'static> Tool for DesktopObserveTool<B> {
             return Err(SdkError::Cancelled("desktop_observe cancelled".to_owned()));
         }
         let input: DesktopToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid desktop_observe arguments: {e}"))
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid desktop_observe arguments: {error}"))
             })?;
         let authority = classify_parsed_input(&input)?;
         if !authority.is_read_only {
@@ -1649,6 +1671,10 @@ impl<B: DesktopBackend> DesktopActTool<B> {
 
 #[async_trait]
 impl<B: DesktopBackend + 'static> Tool for DesktopActTool<B> {
+    #[expect(
+        clippy::expect_used,
+        reason = "the handle is a non-empty constant and descriptor() cannot return an error"
+    )]
     fn descriptor(&self) -> ToolDescriptor {
         let act_handle = ResourceHandleId::new(DESKTOP_ACT_CAPABILITY_HANDLE)
             .expect("static capability handle valid");
@@ -1678,8 +1704,8 @@ impl<B: DesktopBackend + 'static> Tool for DesktopActTool<B> {
             return Err(SdkError::Cancelled("desktop_act cancelled".to_owned()));
         }
         let input: DesktopToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid desktop_act arguments: {e}"))
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid desktop_act arguments: {error}"))
             })?;
         // Always require explicit `desktop-act` capability on `DesktopActTool`!
         let required = DesktopActionAuthority {
@@ -1734,6 +1760,10 @@ impl<B: DesktopBackend> DesktopTool<B> {
 
 #[async_trait]
 impl<B: DesktopBackend + 'static> Tool for DesktopTool<B> {
+    #[expect(
+        clippy::expect_used,
+        reason = "the handles are non-empty constants and descriptor() cannot return an error"
+    )]
     fn descriptor(&self) -> ToolDescriptor {
         let obs_handle = ResourceHandleId::new(DESKTOP_OBSERVE_CAPABILITY_HANDLE)
             .expect("static capability handle valid");
@@ -1765,8 +1795,8 @@ impl<B: DesktopBackend + 'static> Tool for DesktopTool<B> {
             return Err(SdkError::Cancelled("desktop tool cancelled".to_owned()));
         }
         let input: DesktopToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid desktop tool arguments: {e}"))
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid desktop tool arguments: {error}"))
             })?;
         let authority = classify_parsed_input(&input)?;
         ctx.progress

@@ -2,7 +2,7 @@
 //! RGBA/PNG Frame, and Error domain types extracted from `oh-my-soup/crates/natives/src/desktop/`
 //! (RFC-0001 v5 §4.3, §4.4 Slot 3, §6.2).
 
-use std::io::Write;
+use std::{fmt::Write as _, io::Write};
 
 use flate2::{Compression, write::ZlibEncoder};
 use oms_sdk::SdkError;
@@ -105,7 +105,7 @@ pub struct DesktopDisplay {
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    /// Display DPI / HiDPI scale factor (e.g. `1.0`, `1.5`, `2.0`).
+    /// Display DPI / `HiDPI` scale factor (e.g. `1.0`, `1.5`, `2.0`).
     pub scale: f64,
     pub pixel_x: u32,
     pub pixel_y: u32,
@@ -158,6 +158,10 @@ impl ScreenState {
 /// Feature and permission capability surface of a [`crate::DesktopBackend`]
 /// (extracted from `desktop/types.rs` + `desktop/feature_caps.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized capability flags"
+)]
 pub struct FeatureCaps {
     pub backend: String,
     pub display_server: Option<String>,
@@ -196,8 +200,8 @@ impl DisplaySelector {
     pub fn parse(display: Option<&str>) -> Self {
         match display.map(str::trim) {
             None | Some("") => Self::Active,
-            Some(v) if v.eq_ignore_ascii_case("active") => Self::Active,
-            Some(v) if v.eq_ignore_ascii_case("all") => Self::All,
+            Some(value) if value.eq_ignore_ascii_case("active") => Self::Active,
+            Some(value) if value.eq_ignore_ascii_case("all") => Self::All,
             Some(id) => Self::Id(id.to_owned()),
         }
     }
@@ -210,7 +214,7 @@ impl DisplaySelector {
     ) -> Result<Vec<DesktopDisplay>, DesktopError> {
         match self {
             Self::All => {}
-            Self::Id(id) => displays.retain(|d| d.id == *id),
+            Self::Id(id) => displays.retain(|display| display.id == *id),
             Self::Active => {
                 let selected = focused
                     .and_then(|win| {
@@ -224,6 +228,10 @@ impl DisplaySelector {
                                     .min(i64::from(disp.x) + i64::from(disp.width));
                                 let bottom = (i64::from(win.y) + i64::from(win.height))
                                     .min(i64::from(disp.y) + i64::from(disp.height));
+                                #[expect(
+                                    clippy::cast_sign_loss,
+                                    reason = "both extents are clamped to be non-negative"
+                                )]
                                 let area =
                                     (right - left).max(0) as u64 * (bottom - top).max(0) as u64;
                                 (idx, area, disp.is_primary)
@@ -232,7 +240,7 @@ impl DisplaySelector {
                             .max_by_key(|(_, area, primary)| (*area, *primary))
                             .map(|(idx, ..)| idx)
                     })
-                    .or_else(|| displays.iter().position(|d| d.is_primary))
+                    .or_else(|| displays.iter().position(|display| display.is_primary))
                     .or_else(|| (!displays.is_empty()).then_some(0));
 
                 if let Some(idx) = selected {
@@ -313,7 +321,7 @@ impl AxRole {
             Self::Toolbar => "toolbar",
             Self::Group => "group",
             Self::Generic => "generic",
-            Self::Custom(s) => s.as_str(),
+            Self::Custom(name) => name.as_str(),
         }
     }
 
@@ -437,23 +445,27 @@ impl AxNode {
         lines.join("\n")
     }
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "formatting into a String cannot fail"
+    )]
     fn render_into(&self, depth: usize, out: &mut Vec<String>) {
         let indent = "  ".repeat(depth);
         let mut line = format!("{indent}- {}", self.role.as_str());
         if let Some(title) = &self.title {
             if !title.is_empty() {
-                line.push_str(&format!(" {title:?}"));
+                let _ = write!(line, " {title:?}");
             }
         }
-        line.push_str(&format!(" [ref={}]", self.ax_ref));
+        let _ = write!(line, " [ref={}]", self.ax_ref);
         if self.role.is_password() || self.is_secure {
             // Never leak password field values in AX text dumps!
-            if self.value.as_ref().is_some_and(|v| !v.is_empty()) {
+            if self.value.as_ref().is_some_and(|value| !value.is_empty()) {
                 line.push_str(": \"[REDACTED]\"");
             }
         } else if let Some(val) = &self.value {
             if !val.is_empty() {
-                line.push_str(&format!(": {val:?}"));
+                let _ = write!(line, ": {val:?}");
             }
         }
         if !self.enabled {
@@ -466,7 +478,7 @@ impl AxNode {
             line.push_str(" (secure)");
         }
         if !self.actions.is_empty() {
-            line.push_str(&format!(" actions={}", self.actions.join(",")));
+            let _ = write!(line, " actions={}", self.actions.join(","));
         }
         out.push(line);
         for child in &self.children {
@@ -480,7 +492,7 @@ pub fn normalize_ax_ref(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed
         .strip_prefix("[ref=")
-        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|tail| tail.strip_suffix(']'))
     {
         return inner.trim().to_owned();
     }
@@ -514,7 +526,11 @@ impl CapturedFrame {
         }
         let pixel_count = usize::try_from(width)
             .ok()
-            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|columns| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|rows| columns.checked_mul(rows))
+            })
             .ok_or_else(|| DesktopError::InvalidCoordinate {
                 message: "frame pixel count overflowed".to_owned(),
             })?;
@@ -565,38 +581,38 @@ impl CapturedFrame {
         ihdr[10] = 0;
         ihdr[11] = 0;
         ihdr[12] = 0;
-        write_png_chunk(&mut png, b"IHDR", &ihdr);
+        write_png_chunk(&mut png, *b"IHDR", &ihdr);
 
         // IDAT chunk: filter byte `0` (None) prepended to each scanline, compressed with zlib
         let stride = (self.width as usize) * 4;
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         for row in self.rgba.chunks_exact(stride) {
-            encoder
-                .write_all(&[0u8])
-                .map_err(|e| DesktopError::Backend(format!("PNG zlib write failed: {e}")))?;
-            encoder
-                .write_all(row)
-                .map_err(|e| DesktopError::Backend(format!("PNG zlib write failed: {e}")))?;
+            encoder.write_all(&[0u8]).map_err(|error| {
+                DesktopError::Backend(format!("PNG zlib write failed: {error}"))
+            })?;
+            encoder.write_all(row).map_err(|error| {
+                DesktopError::Backend(format!("PNG zlib write failed: {error}"))
+            })?;
         }
         let compressed = encoder
             .finish()
-            .map_err(|e| DesktopError::Backend(format!("PNG zlib finish failed: {e}")))?;
-        write_png_chunk(&mut png, b"IDAT", &compressed);
+            .map_err(|error| DesktopError::Backend(format!("PNG zlib finish failed: {error}")))?;
+        write_png_chunk(&mut png, *b"IDAT", &compressed);
 
         // IEND chunk
-        write_png_chunk(&mut png, b"IEND", &[]);
+        write_png_chunk(&mut png, *b"IEND", &[]);
         Ok(png)
     }
 }
 
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(&chunk_type);
     out.extend_from_slice(data);
 
     let mut crc = crc32fast::Hasher::new();
-    crc.update(chunk_type);
+    crc.update(&chunk_type);
     crc.update(data);
     out.extend_from_slice(&crc.finalize().to_be_bytes());
 }

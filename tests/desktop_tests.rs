@@ -153,7 +153,7 @@ fn compute_ax_delta_detects_modal_dialog_focus_shift_and_text_edit_omitting_unch
     let e5_change = delta
         .changed
         .iter()
-        .find(|c| c.ax_ref == "e5")
+        .find(|change| change.ax_ref == "e5")
         .expect("e5 value/focus edit must appear in changed");
     assert!(e5_change.value_changed);
     assert!(e5_change.focus_changed);
@@ -165,7 +165,10 @@ fn compute_ax_delta_detects_modal_dialog_focus_shift_and_text_edit_omitting_unch
     // Untouched toolbar subtree (`e2`, `e3`, `e4`) and status (`e6`) MUST be omitted from `changed`/`added`/`removed`!
     for untouched in ["e2", "e3", "e4", "e6"] {
         assert!(
-            !delta.changed.iter().any(|c| c.ax_ref == untouched),
+            !delta
+                .changed
+                .iter()
+                .any(|change| change.ax_ref == untouched),
             "unchanged node `{untouched}` must be omitted from delta.changed"
         );
     }
@@ -524,8 +527,8 @@ fn keychord_engine_validates_chords_typo_hints_and_blocks_alt_f4() {
     let res: Result<(), &str> = hold_keys(
         &mut trace,
         [KeyName::Ctrl, KeyName::Shift],
-        |t, k, d| {
-            t.push((k, d));
+        |events, key, direction| {
+            events.push((key, direction));
             Ok(())
         },
         |_| Err("boom"),
@@ -780,10 +783,10 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
         None
     };
 
-    let client = if let Some(c) = &mut confined_child {
+    let client = if let Some(child) = &mut confined_child {
         RpcToolClient::connect(
-            c.take_stdout().expect("stdout"),
-            c.take_stdin().expect("stdin"),
+            child.take_stdout().expect("stdout"),
+            child.take_stdin().expect("stdin"),
             ConnectionEpoch::new(5),
             host_info,
             Arc::new(NoopHostProxy),
@@ -811,13 +814,13 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
     assert_eq!(tools.len(), 3);
     let obs_desc = tools
         .iter()
-        .find(|t| t.tool_id == DESKTOP_OBSERVE_TOOL_ID)
+        .find(|tool| tool.tool_id == DESKTOP_OBSERVE_TOOL_ID)
         .expect("desktop_observe advertised");
     assert_eq!(obs_desc.scheduling_class, SchedulingClass::Read);
 
     let act_desc = tools
         .iter()
-        .find(|t| t.tool_id == DESKTOP_ACT_TOOL_ID)
+        .find(|tool| tool.tool_id == DESKTOP_ACT_TOOL_ID)
         .expect("desktop_act advertised");
     assert_eq!(act_desc.scheduling_class, SchedulingClass::Exec);
     assert_eq!(act_desc.approval_severity, ApprovalSeverity::Critical);
@@ -886,8 +889,8 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
     client.shutdown();
     drop(client);
 
-    if let Some(mut c) = confined_child {
-        let status = tokio::time::timeout(Duration::from_secs(5), c.wait())
+    if let Some(mut child) = confined_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("confined child exits cleanly")
             .expect("wait confined");
@@ -895,8 +898,8 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             status.success(),
             "expected clean confined exit, got {status}"
         );
-    } else if let Some(mut p) = plain_child {
-        let status = tokio::time::timeout(Duration::from_secs(5), p.wait())
+    } else if let Some(mut child) = plain_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("child exits cleanly")
             .expect("wait child");
@@ -979,7 +982,7 @@ fn c1_password_field_redacted_in_window_ax_and_blocked_in_value_equals_expect() 
         serde_json::from_value(ax_resp["roots"].clone()).expect("deserialize roots");
     let pwd_node = roots
         .iter()
-        .find_map(|r| r.find_by_ref("pwd-input"))
+        .find_map(|root| root.find_by_ref("pwd-input"))
         .expect("pwd-input present in roots");
     assert_eq!(pwd_node.value.as_deref(), Some("[REDACTED]"));
 }
@@ -1100,7 +1103,7 @@ fn l1_destructive_keychords_blocked_even_with_extra_modifiers() {
     // Non-destructive chords remain permitted
     for safe in ["Ctrl+Shift+Q", "Alt+Shift+Q", "Ctrl+Shift+F4", "Ctrl+C"] {
         parse_and_validate_keychord(safe, policy)
-            .unwrap_or_else(|e| panic!("safe chord `{safe}` should be allowed, got {e}"));
+            .unwrap_or_else(|error| panic!("safe chord `{safe}` should be allowed, got {error}"));
     }
 }
 
@@ -1127,15 +1130,22 @@ fn h30_compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate
         (u32::MAX, u32::MAX),
     ] {
         let expected = fit_standard_capture_dimensions(nw, nh).expect("kernel fit");
-        let t = CoordinateTransform::from_native_resolution(nw, nh).expect("transform");
-        assert_eq!((t.model_width, t.model_height), expected);
-        assert!(t.is_coordinate_safe());
+        let transform = CoordinateTransform::from_native_resolution(nw, nh).expect("transform");
+        assert_eq!((transform.model_width, transform.model_height), expected);
+        assert!(transform.is_coordinate_safe());
 
         // Exact integer pixel mapping delegates directly to `oms_compaction_kernel::map_model_point_to_native`
-        let (mx, my) = (t.model_width - 1, t.model_height - 1);
-        let expected_nat = map_model_point_to_native(mx, my, t.model_width, t.model_height, nw, nh)
-            .expect("kernel map");
-        let actual_nat = t
+        let (mx, my) = (transform.model_width - 1, transform.model_height - 1);
+        let expected_nat = map_model_point_to_native(
+            mx,
+            my,
+            transform.model_width,
+            transform.model_height,
+            nw,
+            nh,
+        )
+        .expect("kernel map");
+        let actual_nat = transform
             .model_pixel_to_native_pixel(mx, my)
             .expect("model_pixel_to_native_pixel");
         assert_eq!(actual_nat, expected_nat);
@@ -1146,21 +1156,21 @@ fn h30_compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate
             actual_nat.1,
             nw,
             nh,
-            t.model_width,
-            t.model_height,
+            transform.model_width,
+            transform.model_height,
         )
         .expect("kernel inverse map");
-        let actual_mod = t
+        let actual_mod = transform
             .native_pixel_to_model_pixel(actual_nat.0, actual_nat.1)
             .expect("native_pixel_to_model_pixel");
         assert_eq!(actual_mod, expected_mod);
-        assert!(actual_mod.0 < t.model_width && actual_mod.1 < t.model_height);
+        assert!(actual_mod.0 < transform.model_width && actual_mod.1 < transform.model_height);
 
         // Edge-of-frame `f64` coordinate strictly stays in-bounds `< native`
-        let edge = t
+        let edge = transform
             .model_to_display_point(
-                f64::from(t.model_width).next_down(),
-                f64::from(t.model_height).next_down(),
+                f64::from(transform.model_width).next_down(),
+                f64::from(transform.model_height).next_down(),
             )
             .expect("edge point maps strictly in-bounds");
         assert!(edge.native_pixel_x < f64::from(nw));

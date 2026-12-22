@@ -2,6 +2,10 @@
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, §7 Phase 3).
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stderr,
+    reason = "startup and exit errors are reported on stderr; stdout carries RPC"
+)]
 
 use std::{env, process::ExitCode, time::Duration};
 
@@ -18,7 +22,7 @@ struct CliOptions {
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
@@ -56,7 +60,7 @@ where
 
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
-        Ok(o) => o,
+        Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("oms-tool-desktop: {msg}");
             return ExitCode::from(2);
@@ -99,7 +103,7 @@ mod tests {
     use super::*;
 
     fn args(raw: &[&str]) -> Vec<String> {
-        raw.iter().map(|s| (*s).to_owned()).collect()
+        raw.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
     #[test]

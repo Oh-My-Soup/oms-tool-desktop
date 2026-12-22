@@ -152,13 +152,11 @@ impl AxTreeDelta {
 }
 
 fn flatten_ax_forest(roots: &[AxNode]) -> Vec<FlatAxEntry> {
-    let mut out = Vec::new();
-
     fn visit(node: &AxNode, parent_ref: Option<&str>, index: u32, out: &mut Vec<FlatAxEntry>) {
         let safe_value = if node.role.is_password() || node.is_secure {
             node.value
                 .as_ref()
-                .filter(|v| !v.is_empty())
+                .filter(|value| !value.is_empty())
                 .map(|_| "[REDACTED]".to_owned())
         } else {
             node.value.clone()
@@ -191,6 +189,7 @@ fn flatten_ax_forest(roots: &[AxNode]) -> Vec<FlatAxEntry> {
         }
     }
 
+    let mut out = Vec::new();
     for (idx, root) in roots.iter().enumerate() {
         visit(root, None, u32::try_from(idx).unwrap_or(u32::MAX), &mut out);
     }
@@ -214,13 +213,13 @@ pub fn compute_ax_delta(prev: &[AxNode], curr: &[AxNode]) -> AxTreeDelta {
         .find(|n| n.focused)
         .map(|n| n.ax_ref.clone());
 
-    let focus_change = if prev_focused != curr_focused {
+    let focus_change = if prev_focused == curr_focused {
+        None
+    } else {
         Some(AxFocusChange {
             previous_focused_ref: prev_focused,
             current_focused_ref: curr_focused,
         })
-    } else {
-        None
     };
 
     let mut prev_by_ref: BTreeMap<String, FlatAxEntry> = BTreeMap::new();
@@ -340,7 +339,7 @@ impl AxDeltaTracker {
                 let found = self
                     .windows
                     .iter()
-                    .find(|b| b.window_id == window_id && b.generation == tok)
+                    .find(|baseline| baseline.window_id == window_id && baseline.generation == tok)
                     .ok_or_else(|| DesktopError::AxRefNotFound {
                         ax_ref: format!(
                             "stale or missing AX baseline generation `{tok}` for window `{window_id}`"
@@ -354,7 +353,11 @@ impl AxDeltaTracker {
         self.next_generation += 1;
         let generation = format!("axgen-{}", self.next_generation);
 
-        if let Some(pos) = self.windows.iter().position(|b| b.window_id == window_id) {
+        if let Some(pos) = self
+            .windows
+            .iter()
+            .position(|baseline| baseline.window_id == window_id)
+        {
             self.windows.remove(pos);
         }
         if self.windows.len() >= AX_DELTA_WINDOW_LIMIT {
