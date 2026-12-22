@@ -3,7 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use base64::Engine as _;
 use oms_confinement::{ConfinementPolicy, probe_confinement_support, spawn_confined};
@@ -399,12 +406,25 @@ fn secure_input_and_focused_password_text_blocks_keys_paste_type_and_unredacted_
 enum InspectionFault {
     ListWindows,
     AxTree,
+    /// Secure input starts while a frame is captured.
+    SecureInputDuringCapture,
 }
 
-/// The simulator, with one of the two inspection calls failing.
+/// The simulator, with a fault in what the supervisor can find out.
 struct UninspectableBackend {
     inner: VirtualLinuxDesktopBackend,
     fault: InspectionFault,
+    captured: AtomicBool,
+}
+
+impl UninspectableBackend {
+    fn new(inner: VirtualLinuxDesktopBackend, fault: InspectionFault) -> Self {
+        Self {
+            inner,
+            fault,
+            captured: AtomicBool::new(false),
+        }
+    }
 }
 
 impl UninspectableBackend {
@@ -438,6 +458,8 @@ impl DesktopBackend for UninspectableBackend {
 
     fn secure_input_active(&self) -> bool {
         self.inner.secure_input_active()
+            || (self.fault == InspectionFault::SecureInputDuringCapture
+                && self.captured.load(Ordering::Relaxed))
     }
 
     fn ax_tree(&self, window_id: &str) -> Result<Vec<AxNode>, DesktopError> {
@@ -449,6 +471,7 @@ impl DesktopBackend for UninspectableBackend {
         &self,
         display_id: Option<&str>,
     ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
+        self.captured.store(true, Ordering::Relaxed);
         self.inner.capture_raw_frame(display_id)
     }
 
@@ -500,7 +523,7 @@ fn input_and_capture_are_refused_when_the_password_field_check_fails() {
     for fault in [InspectionFault::ListWindows, InspectionFault::AxTree] {
         let mut inner = VirtualLinuxDesktopBackend::standard_2560x1440();
         inner.open_password_dialog("win-editor");
-        let mut supervisor = DesktopSupervisor::new(UninspectableBackend { inner, fault });
+        let mut supervisor = DesktopSupervisor::new(UninspectableBackend::new(inner, fault));
 
         let refusals = [
             supervisor.keys(None, "Return", None).map(|_| ()),
@@ -525,6 +548,24 @@ fn input_and_capture_are_refused_when_the_password_field_check_fails() {
         assert!(redacted.redacted);
         assert!(supervisor.feature_caps().expect("caps").secure_input);
     }
+}
+
+#[test]
+fn a_frame_is_not_shown_if_a_password_prompt_opened_while_it_was_taken() {
+    let supervisor = || {
+        DesktopSupervisor::new(UninspectableBackend::new(
+            VirtualLinuxDesktopBackend::standard_2560x1440(),
+            InspectionFault::SecureInputDuringCapture,
+        ))
+    };
+    assert!(matches!(
+        supervisor().capture_frame(None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    let redacted = supervisor()
+        .capture_frame_redacted(None)
+        .expect("a blacked-out frame is allowed");
+    assert!(redacted.redacted);
 }
 
 #[test]

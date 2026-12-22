@@ -334,7 +334,10 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         display_id: Option<&str>,
     ) -> Result<DesktopScreenshot, DesktopError> {
         self.check_secure_input_freeze("capture_frame", None)?;
-        self.capture_frame_internal(display_id, false)
+        let captured = self.backend.capture_raw_frame(display_id)?;
+        // A password prompt can open while the frame is taken, and then it can be in the picture.
+        self.check_secure_input_freeze("capture_frame", None)?;
+        self.encode_screenshot(captured, false)
     }
 
     /// Capture a coordinate-safe (`<= 1280x896`) screenshot that automatically scrubs/blacks out
@@ -343,16 +346,18 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         &mut self,
         display_id: Option<&str>,
     ) -> Result<DesktopScreenshot, DesktopError> {
-        let redact = self.detect_secure_input_reason(None).is_some();
-        self.capture_frame_internal(display_id, redact)
+        let was_secure = self.detect_secure_input_reason(None).is_some();
+        let captured = self.backend.capture_raw_frame(display_id)?;
+        let redact = was_secure || self.detect_secure_input_reason(None).is_some();
+        self.encode_screenshot(captured, redact)
     }
 
-    fn capture_frame_internal(
+    /// Scale a captured frame for the model. From now on, pointer coordinates refer to it.
+    fn encode_screenshot(
         &mut self,
-        display_id: Option<&str>,
+        (display, raw_frame): (DesktopDisplay, CapturedFrame),
         redact_pixels: bool,
     ) -> Result<DesktopScreenshot, DesktopError> {
-        let (display, raw_frame) = self.backend.capture_raw_frame(display_id)?;
         let transform = CoordinateTransform::for_display_coordinate_safe(&display)?;
 
         let scaled_frame = if redact_pixels {
