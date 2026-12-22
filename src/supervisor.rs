@@ -315,6 +315,9 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
 
     /// Detect whether OS secure-input is active OR any focused `AxNode` in the focused/target window
     /// has `role == AxRole::PasswordText` or `is_secure == true`.
+    ///
+    /// Also returns a reason when the backend cannot list the windows or read the accessibility tree
+    /// of the focused/target window, because a focused password field would then go unnoticed.
     pub fn detect_secure_input_reason(&self, target_window_id: Option<&str>) -> Option<String> {
         if self.backend.secure_input_active() {
             let holder = self
@@ -328,21 +331,35 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             ));
         }
 
-        let windows = self.backend.list_windows().unwrap_or_default();
+        let windows = match self.backend.list_windows() {
+            Ok(windows) => windows,
+            Err(error) => {
+                return Some(format!(
+                    "could not check for a focused password field, because listing windows failed: {error}"
+                ));
+            }
+        };
         for win in &windows {
             let should_check = win.focused || target_window_id == Some(win.id.as_str());
             if should_check {
-                if let Ok(roots) = self.backend.ax_tree(&win.id) {
-                    for root in &roots {
-                        if let Some(sec_node) = root.focused_secure_node() {
-                            return Some(format!(
-                                "focused AX node `{}` (role=`{}`, is_secure={}) in window `{}` is a protected credential/password field",
-                                sec_node.ax_ref,
-                                sec_node.role.as_str(),
-                                sec_node.is_secure,
-                                win.id
-                            ));
-                        }
+                let roots = match self.backend.ax_tree(&win.id) {
+                    Ok(roots) => roots,
+                    Err(error) => {
+                        return Some(format!(
+                            "could not check window `{}` for a focused password field, because reading its accessibility tree failed: {error}",
+                            win.id
+                        ));
+                    }
+                };
+                for root in &roots {
+                    if let Some(sec_node) = root.focused_secure_node() {
+                        return Some(format!(
+                            "focused AX node `{}` (role=`{}`, is_secure={}) in window `{}` is a protected credential/password field",
+                            sec_node.ax_ref,
+                            sec_node.role.as_str(),
+                            sec_node.is_secure,
+                            win.id
+                        ));
                     }
                 }
             }
@@ -406,7 +423,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     /// Capture an unredacted coordinate-safe (`<= 1280x896`) screenshot.
     ///
     /// **Mandatory Security Invariant**: Fails closed with [`DesktopError::SecureInputBlocked`]
-    /// whenever `backend.secure_input_active()` is true OR any focused `AxNode` is `PasswordText` / `is_secure`!
+    /// whenever `backend.secure_input_active()` is true OR any focused `AxNode` is `PasswordText` / `is_secure`,
+    /// or when the backend cannot tell!
     pub fn capture_frame(
         &mut self,
         display_id: Option<&str>,

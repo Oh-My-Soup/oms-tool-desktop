@@ -19,14 +19,15 @@ use oms_sdk::{
     default_handshake_info,
 };
 use oms_tool_desktop::{
-    AxRole, COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH, CallChainStep,
-    CoordinateTransform, DESKTOP_ACT_CAPABILITY_HANDLE, DESKTOP_ACT_TOOL_ID,
-    DESKTOP_OBSERVE_CAPABILITY_HANDLE, DESKTOP_OBSERVE_TOOL_ID, DESKTOP_TOOL_ID, DesktopActRequest,
-    DesktopError, DesktopSupervisor, DesktopTool, ExpectCondition, GestureSpec, KeyDirection,
-    KeyName, KeychordPolicy, MODULE_ID, Modifiers, MouseButton, PadKey, PhysicalKey,
-    VirtualLinuxDesktopBackend, classify_desktop_invocation, compute_ax_delta, hold_keys,
-    is_read_only_call_chain, module_manifest_toml, parse_and_validate_keychord, parse_key,
-    physical_key,
+    AxNode, AxRole, COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH,
+    CallChainStep, CapturedFrame, CoordinateTransform, DESKTOP_ACT_CAPABILITY_HANDLE,
+    DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_CAPABILITY_HANDLE, DESKTOP_OBSERVE_TOOL_ID,
+    DESKTOP_TOOL_ID, DesktopActRequest, DesktopBackend, DesktopDisplay, DesktopError,
+    DesktopSupervisor, DesktopTool, DesktopWindow, DisplayMappedPoint, ExpectCondition,
+    FeatureCaps, FrontApp, GestureSpec, KeyDirection, KeyName, KeychordPolicy, MODULE_ID,
+    Modifiers, MouseButton, PadKey, ParsedKeychord, PhysicalKey, VirtualLinuxDesktopBackend,
+    classify_desktop_invocation, compute_ax_delta, hold_keys, is_read_only_call_chain,
+    module_manifest_toml, parse_and_validate_keychord, parse_key, physical_key,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -406,6 +407,138 @@ fn secure_input_and_focused_password_text_blocks_keys_paste_type_and_unredacted_
     supervisor
         .keys(Some("win-editor"), "Ctrl+Shift+P", None)
         .expect("keys succeed once secure input is cleared");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectionFault {
+    ListWindows,
+    AxTree,
+}
+
+/// The simulator, with one of the two inspection calls failing.
+struct UninspectableBackend {
+    inner: VirtualLinuxDesktopBackend,
+    fault: InspectionFault,
+}
+
+impl UninspectableBackend {
+    fn check(&self, call: InspectionFault) -> Result<(), DesktopError> {
+        if self.fault == call {
+            return Err(DesktopError::Backend(
+                "accessibility bus timed out".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl DesktopBackend for UninspectableBackend {
+    fn displays(&self) -> Result<Vec<DesktopDisplay>, DesktopError> {
+        self.inner.displays()
+    }
+
+    fn list_windows(&self) -> Result<Vec<DesktopWindow>, DesktopError> {
+        self.check(InspectionFault::ListWindows)?;
+        self.inner.list_windows()
+    }
+
+    fn front_app(&self) -> Result<Option<FrontApp>, DesktopError> {
+        self.inner.front_app()
+    }
+
+    fn feature_caps(&self) -> Result<FeatureCaps, DesktopError> {
+        self.inner.feature_caps()
+    }
+
+    fn secure_input_active(&self) -> bool {
+        self.inner.secure_input_active()
+    }
+
+    fn ax_tree(&self, window_id: &str) -> Result<Vec<AxNode>, DesktopError> {
+        self.check(InspectionFault::AxTree)?;
+        self.inner.ax_tree(window_id)
+    }
+
+    fn capture_raw_frame(
+        &self,
+        display_id: Option<&str>,
+    ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
+        self.inner.capture_raw_frame(display_id)
+    }
+
+    fn dispatch_gesture(
+        &mut self,
+        window_id: Option<&str>,
+        gesture: &GestureSpec,
+        mapped_start: DisplayMappedPoint,
+        mapped_end: Option<DisplayMappedPoint>,
+    ) -> Result<(), DesktopError> {
+        self.inner
+            .dispatch_gesture(window_id, gesture, mapped_start, mapped_end)
+    }
+
+    fn dispatch_keychord(
+        &mut self,
+        window_id: Option<&str>,
+        chord: &ParsedKeychord,
+    ) -> Result<(), DesktopError> {
+        self.inner.dispatch_keychord(window_id, chord)
+    }
+
+    fn dispatch_type_text(
+        &mut self,
+        window_id: Option<&str>,
+        text: &str,
+    ) -> Result<(), DesktopError> {
+        self.inner.dispatch_type_text(window_id, text)
+    }
+
+    fn dispatch_paste(&mut self, window_id: Option<&str>, text: &str) -> Result<(), DesktopError> {
+        self.inner.dispatch_paste(window_id, text)
+    }
+
+    fn perform_ax_action(
+        &mut self,
+        window_id: &str,
+        ax_ref: &str,
+        action: &str,
+        payload: Option<&str>,
+    ) -> Result<(), DesktopError> {
+        self.inner
+            .perform_ax_action(window_id, ax_ref, action, payload)
+    }
+}
+
+#[test]
+fn input_and_capture_are_refused_when_the_password_field_check_fails() {
+    for fault in [InspectionFault::ListWindows, InspectionFault::AxTree] {
+        let mut inner = VirtualLinuxDesktopBackend::standard_2560x1440();
+        inner.open_password_dialog("win-editor");
+        let mut supervisor = DesktopSupervisor::new(UninspectableBackend { inner, fault });
+
+        let refusals = [
+            supervisor.keys(None, "Return", None).map(|_| ()),
+            supervisor.type_text(None, "secret", None),
+            supervisor.paste(None, "secret", None),
+            supervisor.capture_frame(None).map(|_| ()),
+        ];
+        for refusal in refusals {
+            assert!(
+                matches!(&refusal, Err(DesktopError::SecureInputBlocked { reason, .. }) if reason.contains("accessibility bus timed out")),
+                "{fault:?}: got {refusal:?}"
+            );
+        }
+        assert!(
+            supervisor.backend().inner.recorded_events().is_empty(),
+            "{fault:?}: no input may reach the backend"
+        );
+
+        let redacted = supervisor
+            .capture_frame_redacted(None)
+            .expect("a blacked-out frame is still allowed");
+        assert!(redacted.redacted);
+        assert!(supervisor.feature_caps().expect("caps").secure_input);
+    }
 }
 
 #[test]
@@ -978,7 +1111,7 @@ fn c1_password_field_redacted_in_window_ax_and_blocked_in_value_equals_expect() 
     );
 
     // Verify nested `pwd-input` inside `roots` specifically has `value == "[REDACTED]"`
-    let roots: Vec<oms_tool_desktop::AxNode> =
+    let roots: Vec<AxNode> =
         serde_json::from_value(ax_resp["roots"].clone()).expect("deserialize roots");
     let pwd_node = roots
         .iter()

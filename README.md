@@ -17,7 +17,7 @@ Nothing else needs to be running. The simulated desktop has one 2560x1440 displa
 | `desktop_act` | Actions that change the desktop | Standalone server only |
 
 - Screenshots are scaled to fit 1280x896, and pointer coordinates are mapped back to the display.
-- Typing, pasting, key chords and unredacted screenshots are refused while secure input or a password field is active.
+- Typing, pasting, key chords and unredacted screenshots are refused while secure input or a password field is active, and when the tool cannot check for one.
 - Key chords such as `Alt+F4` and `Meta+Q` are blocked by default. The standalone `oms-tool-desktop` server allows them with `--allow-destructive-chords`.
 
 ## Permissions
