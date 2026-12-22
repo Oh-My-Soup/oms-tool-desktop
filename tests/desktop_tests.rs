@@ -1027,7 +1027,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
 }
 
 #[test]
-fn c1_password_field_redacted_in_window_ax_and_blocked_in_value_equals_expect() {
+fn password_field_redacted_in_window_ax_and_blocked_in_value_equals_expect() {
     let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
     supervisor.backend_mut().open_password_dialog("win-editor");
 
@@ -1107,7 +1107,7 @@ fn c1_password_field_redacted_in_window_ax_and_blocked_in_value_equals_expect() 
 }
 
 #[test]
-fn h1_gesture_blocked_fail_closed_during_secure_input_and_focused_password_text() {
+fn gesture_blocked_fail_closed_during_secure_input_and_focused_password_text() {
     let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
 
     // Case 1: Focused PasswordText node freezes pointer gestures
@@ -1191,7 +1191,7 @@ fn h1_gesture_blocked_fail_closed_during_secure_input_and_focused_password_text(
 }
 
 #[test]
-fn l1_destructive_keychords_blocked_even_with_extra_modifiers() {
+fn destructive_keychords_blocked_even_with_extra_modifiers() {
     let policy = KeychordPolicy::default();
     for bypass in [
         "Alt+F4",
@@ -1227,7 +1227,7 @@ fn l1_destructive_keychords_blocked_even_with_extra_modifiers() {
 }
 
 #[test]
-fn h30_compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate_mapping() {
+fn compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate_mapping() {
     use oms_compaction_kernel::{
         MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dimensions, fit_standard_capture_dimensions,
         map_model_point_to_native,
