@@ -410,12 +410,9 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         allow_redacted_on_secure: bool,
     ) -> Result<DesktopObservationReport, DesktopError> {
         let secure_frozen = self.detect_secure_input_reason(window_id).is_some();
-        let screenshot = if allow_redacted_on_secure {
-            self.capture_frame_redacted(display_id)?
-        } else {
-            self.capture_frame(display_id)?
-        };
-
+        if !allow_redacted_on_secure {
+            self.check_secure_input_freeze("capture_frame", None)?;
+        }
         let windows = self.backend.list_windows()?;
         let front_app = self.backend.front_app()?;
         let chosen_win = window_id
@@ -434,6 +431,13 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                 )
             }
             None => None,
+        };
+        // Last, because pointer coordinates refer to the latest screenshot. If a step above failed,
+        // the caller never saw this one.
+        let screenshot = if allow_redacted_on_secure {
+            self.capture_frame_redacted(display_id)?
+        } else {
+            self.capture_frame(display_id)?
         };
 
         Ok(DesktopObservationReport {

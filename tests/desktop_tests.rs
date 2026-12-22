@@ -569,6 +569,21 @@ fn a_frame_is_not_shown_if_a_password_prompt_opened_while_it_was_taken() {
 }
 
 #[test]
+fn a_failed_observation_does_not_change_what_coordinates_refer_to() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    let failed = supervisor.observe(Some("win-missing"), None, false);
+    assert!(
+        matches!(failed, Err(DesktopError::WindowNotFound { .. })),
+        "got {failed:?}"
+    );
+    assert_eq!(supervisor.last_transform(), None);
+    supervisor
+        .observe(Some("win-editor"), None, false)
+        .expect("observe");
+    assert!(supervisor.last_transform().is_some());
+}
+
+#[test]
 fn user_takeover_fences_out_agent_mutations_until_released_by_new_owner_epoch() {
     let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
     assert_eq!(supervisor.owner_epoch(), 1);
