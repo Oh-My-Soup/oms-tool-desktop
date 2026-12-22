@@ -877,7 +877,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
         &limits,
     );
 
-    // Spawn inside strict zero-network, zero-subprocess Linux Landlock + seccomp-BPF OS confinement!
+    // Spawn inside strict zero-network, zero-subprocess OS confinement!
     let mut confined_child = if probe_confinement_support().is_ok() {
         let policy = ConfinementPolicy::new(&bin, "oms-tool-desktop-rpc-test")
             .with_allow_network(false)

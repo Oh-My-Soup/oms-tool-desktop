@@ -1,6 +1,6 @@
 # oms-tool-desktop
 
-Desktop observation and control tools for [OMS](https://github.com/Oh-My-Soup/oms-next). The only backend so far is a simulated Linux desktop, so the tools do not see or control your real screen.
+Desktop observation and control tools for [OMS](https://github.com/Oh-My-Soup/oms-next). The only backend so far is a simulated Linux desktop, on Linux, macOS and Windows alike, so the tools do not see or control your real screen.
 
 ## Use
 
