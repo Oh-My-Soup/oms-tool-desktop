@@ -163,9 +163,9 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                 match step.method.as_str() {
                     "value" => {
                         let val = if node.role.is_password() || node.is_secure {
-                            node.value.as_ref().map(|_| "[REDACTED]".to_owned())
+                            node.value.map(|_| "[REDACTED]".to_owned())
                         } else {
-                            node.value.clone()
+                            node.value
                         };
                         Ok(json!({ "window_id": win_id, "ref": norm_ref, "value": val }))
                     }
@@ -216,18 +216,22 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     }
 
     fn find_node_across_windows(&self, target_ref: &str) -> Result<(String, AxNode), DesktopError> {
+        let mut unreadable = None;
         for win in self.backend.list_windows()? {
-            if let Ok(roots) = self.backend.ax_tree(&win.id) {
-                for root in &roots {
-                    if let Some(found) = root.find_by_ref(target_ref) {
-                        return Ok((win.id.clone(), found.clone()));
+            match self.backend.ax_tree(&win.id) {
+                Ok(roots) => {
+                    let found = roots.iter().find_map(|root| root.find_by_ref(target_ref));
+                    if let Some(node) = found {
+                        return Ok((win.id, node.clone()));
                     }
                 }
+                Err(error) => unreadable = Some(error),
             }
         }
-        Err(DesktopError::AxRefNotFound {
+        // The element can be in a window whose tree could not be read.
+        Err(unreadable.unwrap_or_else(|| DesktopError::AxRefNotFound {
             ax_ref: target_ref.to_owned(),
-        })
+        }))
     }
 }
 

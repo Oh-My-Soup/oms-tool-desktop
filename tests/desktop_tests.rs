@@ -604,6 +604,26 @@ fn input_for_a_window_that_does_not_exist_is_refused() {
 }
 
 #[test]
+fn a_handle_is_not_reported_missing_when_its_window_cannot_be_read() {
+    let mut supervisor = DesktopSupervisor::new(UninspectableBackend::new(
+        VirtualLinuxDesktopBackend::standard_2560x1440(),
+        InspectionFault::AxTree,
+    ));
+    let step = |method: &str, args| CallChainStep {
+        method: method.to_owned(),
+        args,
+    };
+    let chain = [step("ref", vec!["e3".into()]), step("value", Vec::new())];
+    let error = supervisor
+        .execute_call_chain(&chain, None)
+        .expect_err("no tree can be read");
+    assert!(
+        error.to_string().contains("accessibility bus timed out"),
+        "got {error:?}"
+    );
+}
+
+#[test]
 fn user_takeover_fences_out_agent_mutations_until_released_by_new_owner_epoch() {
     let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
     assert_eq!(supervisor.owner_epoch(), 1);
