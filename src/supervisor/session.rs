@@ -289,6 +289,25 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         Ok(())
     }
 
+    /// Check that input may go to the window. A window that is not listed is refused, because
+    /// nothing is known about its focused field, and the input would go nowhere.
+    fn check_input_target(
+        &self,
+        operation: &str,
+        window_id: Option<&str>,
+    ) -> Result<(), DesktopError> {
+        self.check_secure_input_freeze(operation, window_id)?;
+        if let Some(window_id) = window_id {
+            let windows = self.backend.list_windows()?;
+            if !windows.iter().any(|window| window.id == window_id) {
+                return Err(DesktopError::WindowNotFound {
+                    window_id: window_id.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn feature_caps(&self) -> Result<FeatureCaps, DesktopError> {
         let mut caps = self.backend.feature_caps()?;
         if self.detect_secure_input_reason(None).is_some() {
@@ -486,7 +505,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         caller_epoch: Option<u64>,
     ) -> Result<GestureReceipt, DesktopError> {
         self.check_mutation_lease(caller_epoch)?;
-        self.check_secure_input_freeze("gesture", window_id)?;
+        self.check_input_target("gesture", window_id)?;
         let transform = self.active_or_primary_transform()?;
 
         let (mapped_start, mapped_end) = match &gesture {
@@ -528,7 +547,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         caller_epoch: Option<u64>,
     ) -> Result<ParsedKeychord, DesktopError> {
         self.check_mutation_lease(caller_epoch)?;
-        self.check_secure_input_freeze("keys", window_id)?;
+        self.check_input_target("keys", window_id)?;
         let parsed = parse_and_validate_keychord(chord, self.config.keychord_policy)?;
         self.backend.dispatch_keychord(window_id, &parsed)?;
         Ok(parsed)
@@ -542,7 +561,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         caller_epoch: Option<u64>,
     ) -> Result<(), DesktopError> {
         self.check_mutation_lease(caller_epoch)?;
-        self.check_secure_input_freeze("type", window_id)?;
+        self.check_input_target("type", window_id)?;
         self.backend.dispatch_type_text(window_id, text)
     }
 
@@ -554,7 +573,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         caller_epoch: Option<u64>,
     ) -> Result<(), DesktopError> {
         self.check_mutation_lease(caller_epoch)?;
-        self.check_secure_input_freeze("paste", window_id)?;
+        self.check_input_target("paste", window_id)?;
         self.backend.dispatch_paste(window_id, text)
     }
 

@@ -584,6 +584,26 @@ fn a_failed_observation_does_not_change_what_coordinates_refer_to() {
 }
 
 #[test]
+fn input_for_a_window_that_does_not_exist_is_refused() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    let missing = Some("win-missing");
+    let click = GestureSpec::Move { x: 1.0, y: 1.0 };
+    let refusals = [
+        supervisor.keys(missing, "Return", None).map(|_| ()),
+        supervisor.type_text(missing, "text", None),
+        supervisor.paste(missing, "text", None),
+        supervisor.gesture(missing, click, None).map(|_| ()),
+    ];
+    for refusal in refusals {
+        assert!(
+            matches!(refusal, Err(DesktopError::WindowNotFound { .. })),
+            "got {refusal:?}"
+        );
+    }
+    assert_eq!(supervisor.backend().recorded_events(), []);
+}
+
+#[test]
 fn user_takeover_fences_out_agent_mutations_until_released_by_new_owner_epoch() {
     let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
     assert_eq!(supervisor.owner_epoch(), 1);
