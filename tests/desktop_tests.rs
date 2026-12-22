@@ -5,7 +5,6 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use base64::Engine as _;
 use oms_confinement::{ConfinementPolicy, probe_confinement_support, spawn_confined};
 use oms_contracts::{
@@ -14,9 +13,8 @@ use oms_contracts::{
     TrustClass, TurnId,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
-    default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_desktop::{
     AxNode, AxRole, COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH,
@@ -32,22 +30,9 @@ use oms_tool_desktop::{
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
 
-struct NoopHostProxy;
-
-#[async_trait]
-impl HostCapProxy for NoopHostProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in desktop test".into()))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in desktop test".into()))
-    }
-}
-
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in desktop test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
     }
@@ -922,7 +907,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             child.take_stdin().expect("stdin"),
             ConnectionEpoch::new(5),
             host_info,
-            Arc::new(NoopHostProxy),
+            Arc::new(DenyAllHostCapProxy::new("unused in desktop test")),
             limits,
             WireDeadlines::default(),
         )
@@ -933,7 +918,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             plain_child.as_mut().unwrap(),
             ConnectionEpoch::new(5),
             host_info,
-            Arc::new(NoopHostProxy),
+            Arc::new(DenyAllHostCapProxy::new("unused in desktop test")),
             limits,
             WireDeadlines::default(),
         )

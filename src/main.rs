@@ -7,9 +7,10 @@
     reason = "startup and exit errors are reported on stderr; stdout carries RPC"
 )]
 
-use std::{env, process::ExitCode, time::Duration};
+use std::{env, process::ExitCode};
 
 use oms_contracts::ConnectionEpoch;
+use oms_sdk::{parse_connection_epoch, run_stdio_server};
 use oms_tool_desktop::{
     DesktopSupervisorConfig, KeychordPolicy, VirtualLinuxDesktopBackend, serve_tool_stdio,
 };
@@ -17,16 +18,6 @@ use oms_tool_desktop::{
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
     allow_destructive_chords: bool,
-}
-
-fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
-    let val: u64 = raw
-        .parse()
-        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
-    if val == 0 {
-        return Err("--connection-epoch must be >= 1".to_owned());
-    }
-    Ok(ConnectionEpoch::new(val))
 }
 
 fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
@@ -42,9 +33,9 @@ where
             let val = iter
                 .next()
                 .ok_or_else(|| "missing value for --connection-epoch".to_owned())?;
-            connection_epoch = parse_epoch(&val)?;
+            connection_epoch = parse_connection_epoch(&val)?;
         } else if let Some(val) = arg.strip_prefix("--connection-epoch=") {
-            connection_epoch = parse_epoch(val)?;
+            connection_epoch = parse_connection_epoch(val)?;
         } else if arg == "--allow-destructive-chords" {
             allow_destructive_chords = true;
         } else {
@@ -75,27 +66,10 @@ fn main() -> ExitCode {
         require_explicit_rpc_capabilities: true,
     };
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("oms-tool-desktop: failed to build Tokio runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let result = rt.block_on(serve_tool_stdio(backend, config, opts.connection_epoch));
-    rt.shutdown_timeout(Duration::from_millis(250));
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("oms-tool-desktop: RPC server exited with error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    run_stdio_server(
+        "oms-tool-desktop",
+        serve_tool_stdio(backend, config, opts.connection_epoch),
+    )
 }
 
 #[cfg(test)]
