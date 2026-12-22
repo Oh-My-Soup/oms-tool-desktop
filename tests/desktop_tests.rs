@@ -624,6 +624,19 @@ fn a_handle_is_not_reported_missing_when_its_window_cannot_be_read() {
 }
 
 #[test]
+fn a_release_after_the_highest_owner_epoch_is_refused() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    supervisor
+        .release_user_takeover(u64::MAX)
+        .expect("a higher epoch");
+    let refused = supervisor.release_user_takeover(u64::MAX);
+    assert!(
+        matches!(refused, Err(DesktopError::StaleOwnerLease { .. })),
+        "got {refused:?}"
+    );
+}
+
+#[test]
 fn user_takeover_fences_out_agent_mutations_until_released_by_new_owner_epoch() {
     let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
     assert_eq!(supervisor.owner_epoch(), 1);

@@ -188,7 +188,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     pub fn release_user_takeover(&mut self, new_owner_epoch: u64) -> Result<u64, DesktopError> {
         if new_owner_epoch <= self.owner_epoch {
             return Err(DesktopError::StaleOwnerLease {
-                expected_epoch: self.owner_epoch + 1,
+                expected_epoch: self.owner_epoch.saturating_add(1),
                 actual_epoch: new_owner_epoch,
             });
         }
