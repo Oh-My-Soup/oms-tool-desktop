@@ -6,7 +6,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -28,11 +28,12 @@ use oms_tool_desktop::{
     CallChainStep, CapturedFrame, CoordinateTransform, DESKTOP_ACT_CAPABILITY_HANDLE,
     DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_CAPABILITY_HANDLE, DESKTOP_OBSERVE_TOOL_ID,
     DESKTOP_TOOL_ID, DesktopActRequest, DesktopBackend, DesktopDisplay, DesktopError,
-    DesktopSupervisor, DesktopTool, DesktopWindow, DisplayMappedPoint, ExpectCondition,
-    FeatureCaps, FrontApp, GestureSpec, KeyDirection, KeyName, KeychordPolicy, MODULE_ID,
-    Modifiers, MouseButton, PadKey, ParsedKeychord, PhysicalKey, VirtualLinuxDesktopBackend,
-    classify_desktop_invocation, compute_ax_delta, hold_keys, is_read_only_call_chain,
-    module_manifest_toml, parse_and_validate_keychord, parse_key, physical_key,
+    DesktopScreenshot, DesktopSupervisor, DesktopTool, DesktopWindow, DisplayMappedPoint,
+    ExpectCondition, FeatureCaps, FrontApp, GestureSpec, KeyDirection, KeyName, KeychordPolicy,
+    MODULE_ID, Modifiers, MouseButton, PadKey, ParsedKeychord, PhysicalKey,
+    VirtualLinuxDesktopBackend, classify_desktop_invocation, compute_ax_delta, hold_keys,
+    is_read_only_call_chain, module_manifest_toml, parse_and_validate_keychord, parse_key,
+    physical_key,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -785,6 +786,317 @@ fn window_screenshot_call_chain_refuses_unknown_window_and_observe_reflects_capt
         Err(DesktopError::SecureInputBlocked { .. })
     ));
     assert_eq!(racing_strict.last_transform(), None);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplaysMode {
+    Normal,
+    Fail,
+    Empty,
+}
+
+/// Two-monitor backend (`eDP-1` primary hosting `win-editor`, `DP-2` secondary hosting `win-term`)
+/// with injectable `displays()` failure modes and recorded capture requests.
+struct MultiDisplayBackend {
+    inner: VirtualLinuxDesktopBackend,
+    secondary_display: DesktopDisplay,
+    displays_mode: DisplaysMode,
+    capture_requests: Mutex<Vec<Option<String>>>,
+}
+
+impl MultiDisplayBackend {
+    fn dual_monitor(displays_mode: DisplaysMode) -> Self {
+        let secondary_display = DesktopDisplay {
+            id: "DP-2".to_owned(),
+            name: "Virtual Linux Secondary 1920x1200".to_owned(),
+            x: 1280,
+            y: 0,
+            width: 1920,
+            height: 1200,
+            scale: 1.0,
+            pixel_x: 2560,
+            pixel_y: 0,
+            pixel_width: 1920,
+            pixel_height: 1200,
+            is_primary: false,
+        };
+        Self {
+            inner: VirtualLinuxDesktopBackend::standard_2560x1440(),
+            secondary_display,
+            displays_mode,
+            capture_requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_displays_mode(&mut self, mode: DisplaysMode) {
+        self.displays_mode = mode;
+    }
+
+    fn secondary_display(&self) -> &DesktopDisplay {
+        &self.secondary_display
+    }
+
+    fn capture_requests(&self) -> Vec<Option<String>> {
+        self.capture_requests
+            .lock()
+            .expect("capture_requests mutex")
+            .clone()
+    }
+}
+
+impl DesktopBackend for MultiDisplayBackend {
+    fn displays(&self) -> Result<Vec<DesktopDisplay>, DesktopError> {
+        match self.displays_mode {
+            DisplaysMode::Normal => {
+                let mut displays = self.inner.displays()?;
+                displays.push(self.secondary_display.clone());
+                Ok(displays)
+            }
+            DisplaysMode::Fail => Err(DesktopError::Backend(
+                "display enumeration failed".to_owned(),
+            )),
+            DisplaysMode::Empty => Ok(Vec::new()),
+        }
+    }
+
+    fn list_windows(&self) -> Result<Vec<DesktopWindow>, DesktopError> {
+        let mut windows = self.inner.list_windows()?;
+        for win in &mut windows {
+            if win.id == "win-term" {
+                win.x = 1360;
+                win.y = 100;
+            }
+        }
+        Ok(windows)
+    }
+
+    fn front_app(&self) -> Result<Option<FrontApp>, DesktopError> {
+        self.inner.front_app()
+    }
+
+    fn feature_caps(&self) -> Result<FeatureCaps, DesktopError> {
+        self.inner.feature_caps()
+    }
+
+    fn secure_input_active(&self) -> bool {
+        self.inner.secure_input_active()
+    }
+
+    fn ax_tree(&self, window_id: &str) -> Result<Vec<AxNode>, DesktopError> {
+        self.inner.ax_tree(window_id)
+    }
+
+    fn capture_raw_frame(
+        &self,
+        display_id: Option<&str>,
+    ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
+        self.capture_requests
+            .lock()
+            .expect("capture_requests mutex")
+            .push(display_id.map(str::to_owned));
+        if display_id == Some(self.secondary_display.id.as_str()) {
+            let frame = CapturedFrame::solid(
+                self.secondary_display.pixel_width,
+                self.secondary_display.pixel_height,
+                [16, 48, 80, 255],
+            )?;
+            return Ok((self.secondary_display.clone(), frame));
+        }
+        self.inner.capture_raw_frame(display_id)
+    }
+
+    fn dispatch_gesture(
+        &mut self,
+        window_id: Option<&str>,
+        gesture: &GestureSpec,
+        mapped_start: DisplayMappedPoint,
+        mapped_end: Option<DisplayMappedPoint>,
+    ) -> Result<(), DesktopError> {
+        self.inner
+            .dispatch_gesture(window_id, gesture, mapped_start, mapped_end)
+    }
+
+    fn dispatch_keychord(
+        &mut self,
+        window_id: Option<&str>,
+        chord: &ParsedKeychord,
+    ) -> Result<(), DesktopError> {
+        self.inner.dispatch_keychord(window_id, chord)
+    }
+
+    fn dispatch_type_text(
+        &mut self,
+        window_id: Option<&str>,
+        text: &str,
+    ) -> Result<(), DesktopError> {
+        self.inner.dispatch_type_text(window_id, text)
+    }
+
+    fn dispatch_paste(&mut self, window_id: Option<&str>, text: &str) -> Result<(), DesktopError> {
+        self.inner.dispatch_paste(window_id, text)
+    }
+
+    fn perform_ax_action(
+        &mut self,
+        window_id: &str,
+        ax_ref: &str,
+        action: &str,
+        payload: Option<&str>,
+    ) -> Result<(), DesktopError> {
+        self.inner
+            .perform_ax_action(window_id, ax_ref, action, payload)
+    }
+}
+
+#[test]
+fn window_screenshot_captures_the_secondary_display_hosting_the_window() {
+    let mut supervisor =
+        DesktopSupervisor::new(MultiDisplayBackend::dual_monitor(DisplaysMode::Normal));
+    let expected_secondary_transform =
+        CoordinateTransform::for_display_coordinate_safe(supervisor.backend().secondary_display())
+            .expect("secondary display transform");
+    let step = |method: &str, args| CallChainStep {
+        method: method.to_owned(),
+        args,
+    };
+
+    let secondary_value = supervisor
+        .execute_call_chain(
+            &[
+                step("window", vec![json!("win-term")]),
+                step("screenshot", Vec::new()),
+            ],
+            None,
+        )
+        .expect("window(win-term).screenshot() should capture hosting secondary display");
+    let secondary_shot: DesktopScreenshot =
+        serde_json::from_value(secondary_value).expect("deserialize secondary screenshot");
+    assert_eq!(secondary_shot.display_id, "DP-2");
+    assert_eq!(
+        (secondary_shot.native_width, secondary_shot.native_height),
+        (1920, 1200)
+    );
+    assert_eq!(
+        (secondary_shot.model_width, secondary_shot.model_height),
+        (1280, 800)
+    );
+    assert!((secondary_shot.dpi_scale - 1.0).abs() < f64::EPSILON);
+    assert_eq!(secondary_shot.transform, expected_secondary_transform);
+    assert_eq!(
+        supervisor.last_transform(),
+        Some(expected_secondary_transform)
+    );
+
+    let primary_value = supervisor
+        .execute_call_chain(
+            &[
+                step("window", vec![json!("win-editor")]),
+                step("screenshot", Vec::new()),
+            ],
+            None,
+        )
+        .expect("window(win-editor).screenshot() should capture hosting primary display");
+    let primary_shot: DesktopScreenshot =
+        serde_json::from_value(primary_value).expect("deserialize primary screenshot");
+    assert_eq!(primary_shot.display_id, "eDP-1");
+    assert_eq!(
+        (primary_shot.native_width, primary_shot.native_height),
+        (2560, 1440)
+    );
+    assert_eq!(
+        (primary_shot.model_width, primary_shot.model_height),
+        (1280, 720)
+    );
+    assert_eq!(primary_shot.transform.origin_logical_x, 0);
+    assert_eq!(supervisor.last_transform(), Some(primary_shot.transform));
+
+    assert_eq!(
+        supervisor.backend().capture_requests(),
+        vec![Some("DP-2".to_owned()), Some("eDP-1".to_owned())]
+    );
+}
+
+#[test]
+fn window_screenshot_fails_closed_without_updating_transform_when_display_resolution_fails() {
+    let step = |method: &str, args| CallChainStep {
+        method: method.to_owned(),
+        args,
+    };
+    let chain = [
+        step("window", vec![json!("win-term")]),
+        step("screenshot", Vec::new()),
+    ];
+
+    // 1. Fresh supervisor with failing `displays()` fails closed without capturing or setting `last_transform`.
+    let mut failing = DesktopSupervisor::new(MultiDisplayBackend::dual_monitor(DisplaysMode::Fail));
+    let backend_err = failing
+        .execute_call_chain(&chain, None)
+        .expect_err("window(win-term).screenshot() must fail closed when displays() errors");
+    assert!(
+        matches!(&backend_err, DesktopError::Backend(msg) if msg.contains("display enumeration failed")),
+        "got {backend_err:?}"
+    );
+    assert_eq!(failing.last_transform(), None);
+    assert!(
+        failing.backend().capture_requests().is_empty(),
+        "capture_raw_frame must not be invoked when displays() fails"
+    );
+
+    // 2. Fresh supervisor with empty `displays()` propagates DisplaySelector error instead of falling back to None.
+    let mut empty = DesktopSupervisor::new(MultiDisplayBackend::dual_monitor(DisplaysMode::Empty));
+    let empty_err = empty
+        .execute_call_chain(&chain, None)
+        .expect_err("window(win-term).screenshot() must fail closed when displays() is empty");
+    assert!(
+        matches!(empty_err, DesktopError::InvalidCoordinate { .. }),
+        "got {empty_err:?}"
+    );
+    assert_eq!(empty.last_transform(), None);
+    assert!(
+        empty.backend().capture_requests().is_empty(),
+        "capture_raw_frame must not be invoked when display selection fails"
+    );
+
+    // 3. Previously established secondary-display `last_transform` is preserved when a later `displays()` fails.
+    let mut supervisor =
+        DesktopSupervisor::new(MultiDisplayBackend::dual_monitor(DisplaysMode::Normal));
+    let initial_shot: DesktopScreenshot = serde_json::from_value(
+        supervisor
+            .execute_call_chain(&chain, None)
+            .expect("initial secondary-display screenshot"),
+    )
+    .expect("deserialize initial screenshot");
+    assert_eq!(initial_shot.display_id, "DP-2");
+    let preserved_transform = supervisor.last_transform();
+    assert_eq!(preserved_transform, Some(initial_shot.transform));
+
+    supervisor
+        .backend_mut()
+        .set_displays_mode(DisplaysMode::Fail);
+    let later_err = supervisor
+        .execute_call_chain(&chain, None)
+        .expect_err("displays() failure must not silently capture primary display");
+    assert!(
+        matches!(&later_err, DesktopError::Backend(msg) if msg.contains("display enumeration failed")),
+        "got {later_err:?}"
+    );
+    assert_eq!(supervisor.last_transform(), preserved_transform);
+
+    supervisor
+        .backend_mut()
+        .set_displays_mode(DisplaysMode::Empty);
+    let later_empty_err = supervisor
+        .execute_call_chain(&chain, None)
+        .expect_err("empty displays() must not silently capture primary display");
+    assert!(
+        matches!(later_empty_err, DesktopError::InvalidCoordinate { .. }),
+        "got {later_empty_err:?}"
+    );
+    assert_eq!(supervisor.last_transform(), preserved_transform);
+    assert_eq!(
+        supervisor.backend().capture_requests(),
+        vec![Some("DP-2".to_owned())]
+    );
 }
 
 #[test]

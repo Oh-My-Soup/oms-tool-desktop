@@ -406,7 +406,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     }
 
     /// Capture an unredacted screenshot for the display hosting `window_id`, validating that
-    /// `window_id` exists and failing closed if any window has an active password prompt.
+    /// `window_id` exists and failing closed if any window has an active password prompt or
+    /// display resolution fails.
     pub(super) fn capture_window_frame(
         &mut self,
         window_id: &str,
@@ -419,14 +420,15 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             .ok_or_else(|| DesktopError::WindowNotFound {
                 window_id: window_id.to_owned(),
             })?;
-        let display_id = self
-            .backend
-            .displays()
-            .ok()
-            .and_then(|displays| DisplaySelector::Active.select(displays, Some(&window)).ok())
-            .and_then(|selected| selected.into_iter().next())
-            .map(|display| display.id);
-        self.capture_frame(display_id.as_deref())
+        let displays = self.backend.displays()?;
+        let display = DisplaySelector::Active
+            .select(displays, Some(&window))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| DesktopError::InvalidCoordinate {
+                message: "no active display matched selector `Active`".to_owned(),
+            })?;
+        self.capture_frame(Some(&display.id))
     }
 
     /// Capture a coordinate-safe (`<= 1280x896`) screenshot that automatically scrubs/blacks out
