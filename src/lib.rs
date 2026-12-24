@@ -8,8 +8,9 @@
 //!   downscale transform and `model_to_display_point` inverse mapping so pointer gestures land on the exact pixel
 //!   the model saw.
 //! - **Secure-Input / `PasswordText` Freeze**: fails closed (`SecureInputBlocked`) on `keys`, `type`, `paste`,
-//!   and unredacted `capture_frame` whenever `backend.secure_input_active()` is true or a focused `AxNode`
-//!   has `role == AxRole::PasswordText` / `is_secure == true`, or when the backend cannot tell.
+//!   and unredacted `capture_frame` whenever `backend.secure_input_active()` is true or a protected
+//!   `AxNode` (`role == AxRole::PasswordText` / `is_secure == true`) is focused (or present in any
+//!   window during display capture), or when the backend cannot tell.
 //! - **User Takeover & Turn-Owner Lease Fencing**: `trigger_user_takeover()` immediately fences out all mutating
 //!   agent calls (`UserTakeoverActive`) until explicitly released by a strictly newer owner epoch.
 //! - **Read vs Mutate Separation**: read-only `observe` (`SchedulingClass::Read`) and mutating `act`

@@ -438,6 +438,20 @@ impl AxNode {
         None
     }
 
+    /// Returns `Some(&AxNode)` if any node in this subtree is a `PasswordText` role
+    /// OR has `is_secure == true`, whether currently focused or not.
+    pub fn secure_node(&self) -> Option<&AxNode> {
+        if self.role.is_password() || self.is_secure {
+            return Some(self);
+        }
+        for child in &self.children {
+            if let Some(sec) = child.secure_node() {
+                return Some(sec);
+            }
+        }
+        None
+    }
+
     /// Render upstream-compatible indented `ax()` text (`- role "title" [ref=eN]: "value" (focused) actions=press`).
     pub fn render_ax_text(&self) -> String {
         let mut lines = Vec::new();

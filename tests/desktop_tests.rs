@@ -406,6 +406,7 @@ fn secure_input_and_focused_password_text_blocks_keys_paste_type_and_unredacted_
 enum InspectionFault {
     ListWindows,
     AxTree,
+    AxTreeForWindow(&'static str),
     /// Secure input starts while a frame is captured.
     SecureInputDuringCapture,
 }
@@ -464,6 +465,11 @@ impl DesktopBackend for UninspectableBackend {
 
     fn ax_tree(&self, window_id: &str) -> Result<Vec<AxNode>, DesktopError> {
         self.check(InspectionFault::AxTree)?;
+        if matches!(self.fault, InspectionFault::AxTreeForWindow(target) if target == window_id) {
+            return Err(DesktopError::Backend(
+                "accessibility bus timed out".to_owned(),
+            ));
+        }
         self.inner.ax_tree(window_id)
     }
 
@@ -566,6 +572,219 @@ fn a_frame_is_not_shown_if_a_password_prompt_opened_while_it_was_taken() {
         .capture_frame_redacted(None)
         .expect("a blacked-out frame is allowed");
     assert!(redacted.redacted);
+}
+
+#[test]
+fn unfocused_window_password_dialog_blocks_or_redacts_full_display_screenshots() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    // `win-editor` remains focused while `win-term` (also visible on eDP-1) opens a password dialog.
+    supervisor.backend_mut().open_password_dialog("win-term");
+
+    let step = |method: &str, args| CallChainStep {
+        method: method.to_owned(),
+        args,
+    };
+
+    assert!(
+        matches!(
+            supervisor.capture_frame(None),
+            Err(DesktopError::SecureInputBlocked { .. })
+        ),
+        "capture_frame must fail closed when an unfocused window has a password dialog"
+    );
+    assert_eq!(supervisor.last_transform(), None);
+
+    for target in [Some("win-term"), Some("win-editor"), None] {
+        assert!(
+            matches!(
+                supervisor.observe(target, None, false),
+                Err(DesktopError::SecureInputBlocked { .. })
+            ),
+            "observe({target:?}, false) must fail closed when win-term has a password dialog"
+        );
+    }
+
+    for target in ["win-term", "win-editor"] {
+        let chain = [
+            step("window", vec![json!(target)]),
+            step("screenshot", Vec::new()),
+        ];
+        assert!(
+            matches!(
+                supervisor.execute_call_chain(&chain, None),
+                Err(DesktopError::SecureInputBlocked { .. })
+            ),
+            "window({target}).screenshot() must fail closed when win-term has a password dialog"
+        );
+    }
+
+    let redacted_shot = supervisor
+        .capture_frame_redacted(None)
+        .expect("redacted full-display capture is allowed");
+    assert!(redacted_shot.redacted);
+    let expected_black_png = CapturedFrame::solid(
+        redacted_shot.model_width,
+        redacted_shot.model_height,
+        [0, 0, 0, 255],
+    )
+    .expect("solid black frame")
+    .encode_png()
+    .expect("encode solid black png");
+    let decoded_png = base64::engine::general_purpose::STANDARD
+        .decode(&redacted_shot.png_base64)
+        .expect("valid base64 png");
+    assert_eq!(decoded_png, expected_black_png);
+
+    let obs_term = supervisor
+        .observe(Some("win-term"), None, true)
+        .expect("observe win-term with redaction allowed");
+    assert!(obs_term.secure_input_frozen);
+    assert!(obs_term.screenshot.redacted);
+    assert!(
+        !obs_term
+            .ax_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("hunter2"),
+        "observe ax_text must not leak password value"
+    );
+
+    let obs_editor = supervisor
+        .observe(Some("win-editor"), None, true)
+        .expect("observe win-editor with redaction allowed");
+    assert!(obs_editor.secure_input_frozen);
+    assert!(obs_editor.screenshot.redacted);
+
+    // Even if focus moves off the PasswordText field to the dialog's Cancel button,
+    // the password prompt is still visible on screen and must remain blocked/redacted.
+    supervisor
+        .backend_mut()
+        .focus_ax_node("win-term", "pwd-cancel")
+        .expect("focus pwd-cancel");
+    assert!(matches!(
+        supervisor.capture_frame(None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert!(matches!(
+        supervisor.observe(Some("win-term"), None, false),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    let still_redacted = supervisor
+        .capture_frame_redacted(None)
+        .expect("redacted capture while dialog still visible");
+    assert!(still_redacted.redacted);
+    let obs_unfocused_pwd = supervisor
+        .observe(Some("win-term"), None, true)
+        .expect("redacted observe while dialog still visible");
+    assert!(obs_unfocused_pwd.secure_input_frozen);
+    assert!(obs_unfocused_pwd.screenshot.redacted);
+
+    // Closing the password dialog restores normal unredacted screenshots.
+    supervisor
+        .backend_mut()
+        .close_dialog("win-term", "pwd-dlg", Some("t2"));
+    let clean_shot = supervisor
+        .capture_frame(None)
+        .expect("capture_frame succeeds after closing password dialog");
+    assert!(!clean_shot.redacted);
+    let clean_obs = supervisor
+        .observe(Some("win-term"), None, false)
+        .expect("observe succeeds after closing password dialog");
+    assert!(!clean_obs.secure_input_frozen);
+    assert!(!clean_obs.screenshot.redacted);
+    let chain_shot = supervisor
+        .execute_call_chain(
+            &[
+                step("window", vec![json!("win-term")]),
+                step("screenshot", Vec::new()),
+            ],
+            None,
+        )
+        .expect("window.screenshot succeeds after closing password dialog");
+    assert_eq!(chain_shot["redacted"], json!(false));
+}
+
+#[test]
+fn unreadable_unfocused_window_ax_tree_fails_closed_for_display_capture() {
+    let mut supervisor = DesktopSupervisor::new(UninspectableBackend::new(
+        VirtualLinuxDesktopBackend::standard_2560x1440(),
+        InspectionFault::AxTreeForWindow("win-term"),
+    ));
+
+    let capture_err = supervisor
+        .capture_frame(None)
+        .expect_err("capture_frame must fail closed when an unfocused window AX tree fails");
+    assert!(
+        matches!(&capture_err, DesktopError::SecureInputBlocked { reason, .. } if reason.contains("accessibility bus timed out")),
+        "got {capture_err:?}"
+    );
+
+    let observe_err = supervisor
+        .observe(Some("win-editor"), None, false)
+        .expect_err("observe must fail closed when an unfocused window AX tree fails");
+    assert!(
+        matches!(&observe_err, DesktopError::SecureInputBlocked { reason, .. } if reason.contains("accessibility bus timed out")),
+        "got {observe_err:?}"
+    );
+
+    let redacted_shot = supervisor
+        .capture_frame_redacted(None)
+        .expect("redacted capture succeeds with blacked-out pixels");
+    assert!(redacted_shot.redacted);
+
+    let redacted_obs = supervisor
+        .observe(Some("win-editor"), None, true)
+        .expect("redacted observe succeeds with consistent secure_input_frozen");
+    assert!(redacted_obs.secure_input_frozen);
+    assert!(redacted_obs.screenshot.redacted);
+}
+
+#[test]
+fn window_screenshot_call_chain_refuses_unknown_window_and_observe_reflects_capture_redaction() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    let step = |method: &str, args| CallChainStep {
+        method: method.to_owned(),
+        args,
+    };
+
+    let missing_err = supervisor
+        .execute_call_chain(
+            &[
+                step("window", vec![json!("win-missing")]),
+                step("screenshot", Vec::new()),
+            ],
+            None,
+        )
+        .expect_err("window(missing).screenshot() must return WindowNotFound");
+    assert!(
+        matches!(
+            missing_err,
+            DesktopError::WindowNotFound { ref window_id } if window_id == "win-missing"
+        ),
+        "got {missing_err:?}"
+    );
+    assert_eq!(supervisor.last_transform(), None);
+
+    // If secure input activates during observe(..., true), secure_input_frozen must agree with screenshot.redacted.
+    let mut racing_sup = DesktopSupervisor::new(UninspectableBackend::new(
+        VirtualLinuxDesktopBackend::standard_2560x1440(),
+        InspectionFault::SecureInputDuringCapture,
+    ));
+    let racing_obs = racing_sup
+        .observe(Some("win-editor"), None, true)
+        .expect("redacted observe during capture race");
+    assert!(racing_obs.screenshot.redacted);
+    assert!(racing_obs.secure_input_frozen);
+
+    let mut racing_strict = DesktopSupervisor::new(UninspectableBackend::new(
+        VirtualLinuxDesktopBackend::standard_2560x1440(),
+        InspectionFault::SecureInputDuringCapture,
+    ));
+    assert!(matches!(
+        racing_strict.observe(Some("win-editor"), None, false),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+    assert_eq!(racing_strict.last_transform(), None);
 }
 
 #[test]
