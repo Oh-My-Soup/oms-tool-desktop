@@ -16,8 +16,8 @@ use crate::{
         expectation::{ExpectCondition, resolve_act_candidate, verify_expect_condition},
     },
     types::{
-        AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow, FeatureCaps,
-        FrontApp,
+        AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow,
+        DisplaySelector, FeatureCaps, FrontApp,
     },
 };
 
@@ -221,12 +221,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         Ok(())
     }
 
-    /// Detect whether OS secure-input is active OR any focused `AxNode` in the focused/target window
-    /// has `role == AxRole::PasswordText` or `is_secure == true`.
-    ///
-    /// Also returns a reason when the backend cannot list the windows or read the accessibility tree
-    /// of the focused/target window, because a focused password field would then go unnoticed.
-    pub fn detect_secure_input_reason(&self, target_window_id: Option<&str>) -> Option<String> {
+    fn backend_secure_input_reason(&self) -> Option<String> {
         if self.backend.secure_input_active() {
             let holder = self
                 .backend
@@ -237,6 +232,18 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             return Some(format!(
                 "backend secure keyboard entry is active (holder=`{holder}`)"
             ));
+        }
+        None
+    }
+
+    /// Detect whether OS secure-input is active OR any focused `AxNode` in the focused/target window
+    /// has `role == AxRole::PasswordText` or `is_secure == true`.
+    ///
+    /// Also returns a reason when the backend cannot list the windows or read the accessibility tree
+    /// of the focused/target window, because a focused password field would then go unnoticed.
+    pub fn detect_secure_input_reason(&self, target_window_id: Option<&str>) -> Option<String> {
+        if let Some(reason) = self.backend_secure_input_reason() {
+            return Some(reason);
         }
 
         let windows = match self.backend.list_windows() {
@@ -249,26 +256,57 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         };
         for win in &windows {
             let should_check = win.focused || target_window_id == Some(win.id.as_str());
-            if should_check {
-                let roots = match self.backend.ax_tree(&win.id) {
-                    Ok(roots) => roots,
-                    Err(error) => {
-                        return Some(format!(
-                            "could not check window `{}` for a focused password field, because reading its accessibility tree failed: {error}",
-                            win.id
-                        ));
-                    }
-                };
-                for root in &roots {
-                    if let Some(sec_node) = root.focused_secure_node() {
-                        return Some(format!(
-                            "focused AX node `{}` (role=`{}`, is_secure={}) in window `{}` is a protected credential/password field",
-                            sec_node.ax_ref,
-                            sec_node.role.as_str(),
-                            sec_node.is_secure,
-                            win.id
-                        ));
-                    }
+            if !should_check {
+                continue;
+            }
+
+            let roots = match self.backend.ax_tree(&win.id) {
+                Ok(roots) => roots,
+                Err(error) => {
+                    return Some(format!(
+                        "could not check window `{}` for a focused password field, because reading its accessibility tree failed: {error}",
+                        win.id
+                    ));
+                }
+            };
+            for root in &roots {
+                if let Some(sec_node) = root.focused_secure_node() {
+                    return Some(format_secure_node_reason(sec_node, &win.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Detect whether a full-display screenshot must be blocked or redacted because OS secure input
+    /// is active, any listed window contains a `PasswordText` / `is_secure` `AxNode` (focused or
+    /// visible), or the backend cannot inspect the window list or any window's accessibility tree.
+    fn detect_capture_secure_reason(&self) -> Option<String> {
+        if let Some(reason) = self.backend_secure_input_reason() {
+            return Some(reason);
+        }
+
+        let windows = match self.backend.list_windows() {
+            Ok(windows) => windows,
+            Err(error) => {
+                return Some(format!(
+                    "could not check for a password field, because listing windows failed: {error}"
+                ));
+            }
+        };
+        for win in &windows {
+            let roots = match self.backend.ax_tree(&win.id) {
+                Ok(roots) => roots,
+                Err(error) => {
+                    return Some(format!(
+                        "could not check window `{}` for a password field, because reading its accessibility tree failed: {error}",
+                        win.id
+                    ));
+                }
+            };
+            for root in &roots {
+                if let Some(sec_node) = root.focused_secure_node().or_else(|| root.secure_node()) {
+                    return Some(format_secure_node_reason(sec_node, &win.id));
                 }
             }
         }
@@ -281,6 +319,16 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         target_window_id: Option<&str>,
     ) -> Result<(), DesktopError> {
         if let Some(reason) = self.detect_secure_input_reason(target_window_id) {
+            return Err(DesktopError::SecureInputBlocked {
+                operation: operation.to_owned(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_capture_secure_freeze(&self, operation: &str) -> Result<(), DesktopError> {
+        if let Some(reason) = self.detect_capture_secure_reason() {
             return Err(DesktopError::SecureInputBlocked {
                 operation: operation.to_owned(),
                 reason,
@@ -346,28 +394,63 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     /// Capture an unredacted coordinate-safe (`<= 1280x896`) screenshot.
     ///
     /// **Mandatory Security Invariant**: Fails closed with [`DesktopError::SecureInputBlocked`]
-    /// whenever `backend.secure_input_active()` is true OR any focused `AxNode` is `PasswordText` / `is_secure`,
-    /// or when the backend cannot tell!
+    /// whenever `backend.secure_input_active()` is true OR any listed window contains a
+    /// `PasswordText` / `is_secure` `AxNode`, or when the backend cannot tell!
     pub fn capture_frame(
         &mut self,
         display_id: Option<&str>,
     ) -> Result<DesktopScreenshot, DesktopError> {
-        self.check_secure_input_freeze("capture_frame", None)?;
+        self.check_capture_secure_freeze("capture_frame")?;
         let captured = self.backend.capture_raw_frame(display_id)?;
         // A password prompt can open while the frame is taken, and then it can be in the picture.
-        self.check_secure_input_freeze("capture_frame", None)?;
+        self.check_capture_secure_freeze("capture_frame")?;
         self.encode_screenshot(captured, false)
     }
 
+    /// Capture an unredacted screenshot for the display hosting `window_id`, validating that
+    /// `window_id` exists and failing closed if any window has an active password prompt or
+    /// display resolution fails.
+    pub(super) fn capture_window_frame(
+        &mut self,
+        window_id: &str,
+    ) -> Result<DesktopScreenshot, DesktopError> {
+        self.check_capture_secure_freeze("capture_frame")?;
+        let windows = self.backend.list_windows()?;
+        let window = windows
+            .into_iter()
+            .find(|win| win.id == window_id)
+            .ok_or_else(|| DesktopError::WindowNotFound {
+                window_id: window_id.to_owned(),
+            })?;
+        let displays = self.backend.displays()?;
+        let display = DisplaySelector::Active
+            .select(displays, Some(&window))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| DesktopError::InvalidCoordinate {
+                message: "no active display matched selector `Active`".to_owned(),
+            })?;
+        self.capture_frame(Some(&display.id))
+    }
+
     /// Capture a coordinate-safe (`<= 1280x896`) screenshot that automatically scrubs/blacks out
-    /// the entire pixel buffer (`redacted = true`) if secure input or a `PasswordText` prompt is active.
+    /// the entire pixel buffer (`redacted = true`) if secure input or any window's `PasswordText` /
+    /// `is_secure` prompt is active, or when the backend cannot tell.
     pub fn capture_frame_redacted(
         &mut self,
         display_id: Option<&str>,
     ) -> Result<DesktopScreenshot, DesktopError> {
-        let was_secure = self.detect_secure_input_reason(None).is_some();
+        self.capture_frame_redacted_with_hint(display_id, false)
+    }
+
+    fn capture_frame_redacted_with_hint(
+        &mut self,
+        display_id: Option<&str>,
+        already_secure: bool,
+    ) -> Result<DesktopScreenshot, DesktopError> {
+        let was_secure = already_secure || self.detect_capture_secure_reason().is_some();
         let captured = self.backend.capture_raw_frame(display_id)?;
-        let redact = was_secure || self.detect_secure_input_reason(None).is_some();
+        let redact = was_secure || self.detect_capture_secure_reason().is_some();
         self.encode_screenshot(captured, redact)
     }
 
@@ -421,16 +504,24 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     /// screenshot, and focused/requested window AX dump).
     ///
     /// When `allow_redacted_on_secure == false` (default), fails closed with `SecureInputBlocked`
-    /// if a password prompt or secure input is active; when `true`, returns a scrubbed blacked-out frame (`redacted = true`).
+    /// if secure input or any window's password prompt is active (or cannot be inspected); when
+    /// `true`, returns a scrubbed blacked-out frame (`redacted = true`) with
+    /// `secure_input_frozen = true`.
     pub fn observe(
         &mut self,
         window_id: Option<&str>,
         display_id: Option<&str>,
         allow_redacted_on_secure: bool,
     ) -> Result<DesktopObservationReport, DesktopError> {
-        let secure_frozen = self.detect_secure_input_reason(window_id).is_some();
-        if !allow_redacted_on_secure {
-            self.check_secure_input_freeze("capture_frame", None)?;
+        let mut secure_frozen = false;
+        if let Some(reason) = self.detect_capture_secure_reason() {
+            if !allow_redacted_on_secure {
+                return Err(DesktopError::SecureInputBlocked {
+                    operation: "capture_frame".to_owned(),
+                    reason,
+                });
+            }
+            secure_frozen = true;
         }
         let windows = self.backend.list_windows()?;
         let front_app = self.backend.front_app()?;
@@ -441,6 +532,18 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         let ax_text = match &chosen_win {
             Some(wid) => {
                 let roots = self.backend.ax_tree(wid)?;
+                if let Some(sec_node) = roots
+                    .iter()
+                    .find_map(|root| root.focused_secure_node().or_else(|| root.secure_node()))
+                {
+                    if !allow_redacted_on_secure {
+                        return Err(DesktopError::SecureInputBlocked {
+                            operation: "capture_frame".to_owned(),
+                            reason: format_secure_node_reason(sec_node, wid),
+                        });
+                    }
+                    secure_frozen = true;
+                }
                 Some(
                     roots
                         .iter()
@@ -454,7 +557,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         // Last, because pointer coordinates refer to the latest screenshot. If a step above failed,
         // the caller never saw this one.
         let screenshot = if allow_redacted_on_secure {
-            self.capture_frame_redacted(display_id)?
+            self.capture_frame_redacted_with_hint(display_id, secure_frozen)?
         } else {
             self.capture_frame(display_id)?
         };
@@ -462,7 +565,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         Ok(DesktopObservationReport {
             owner_epoch: self.owner_epoch,
             user_takeover_active: self.user_takeover_active,
-            secure_input_frozen: secure_frozen,
+            secure_input_frozen: secure_frozen || screenshot.redacted,
             front_app,
             windows,
             screenshot,
@@ -662,6 +765,20 @@ pub(super) fn redact_secure_ax_node(node: &mut AxNode) {
     for child in &mut node.children {
         redact_secure_ax_node(child);
     }
+}
+
+fn format_secure_node_reason(sec_node: &AxNode, window_id: &str) -> String {
+    let state = if sec_node.focused {
+        "focused"
+    } else {
+        "visible"
+    };
+    format!(
+        "{state} AX node `{}` (role=`{}`, is_secure={}) in window `{window_id}` is a protected credential/password field",
+        sec_node.ax_ref,
+        sec_node.role.as_str(),
+        sec_node.is_secure,
+    )
 }
 
 #[expect(

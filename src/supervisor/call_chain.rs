@@ -105,9 +105,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                         let delta = self.observe_ax_delta(win_id, baseline)?;
                         serde_json::to_value(delta).map_err(map_serde_err)
                     }
-                    "screenshot" => {
-                        serde_json::to_value(self.capture_frame(None)?).map_err(map_serde_err)
-                    }
+                    "screenshot" => serde_json::to_value(self.capture_window_frame(win_id)?)
+                        .map_err(map_serde_err),
                     "click" => {
                         let (x, y) = extract_xy_args(&step.args)?;
                         let receipt = self.gesture(
