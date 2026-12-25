@@ -133,15 +133,21 @@ pub(super) fn format_windows_sendkeys_chord(
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "screen coordinates fit within i32"
+    reason = "screen coordinates are clamped to i32 range before rounding"
 )]
 pub(super) fn build_windows_gesture_ps(
     gesture: &GestureSpec,
     mapped_start: DisplayMappedPoint,
     mapped_end: Option<DisplayMappedPoint>,
 ) -> String {
-    let sx = mapped_start.native_pixel_x.round() as i32;
-    let sy = mapped_start.native_pixel_y.round() as i32;
+    let sx = mapped_start
+        .logical_x
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let sy = mapped_start
+        .logical_y
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
     let preamble = "Add-Type -AssemblyName System.Windows.Forms; \
         Add-Type -Name NativeMouse -Namespace OmsDesktop -MemberDefinition \
         '[DllImport(\"user32.dll\")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);';";
@@ -171,8 +177,14 @@ pub(super) fn build_windows_gesture_ps(
         }
         GestureSpec::Drag { button, .. } => {
             let end = mapped_end.unwrap_or(mapped_start);
-            let ex = end.native_pixel_x.round() as i32;
-            let ey = end.native_pixel_y.round() as i32;
+            let ex = end
+                .logical_x
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            let ey = end
+                .logical_y
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
             let (down, up) = win32_button_flags(*button);
             format!(
                 "{preamble} [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({sx}, {sy}); \

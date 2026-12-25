@@ -40,46 +40,71 @@ impl Default for DisplayAwakeConfig {
     }
 }
 
+fn validate_reason_bounds_and_controls(raw_reason: &str) -> Result<(), DesktopError> {
+    if raw_reason.len() > MAX_DISPLAY_AWAKE_REASON_LEN {
+        return Err(DesktopError::InvalidCallChain {
+            message: format!(
+                "display-awake hold reason length {} exceeds max {MAX_DISPLAY_AWAKE_REASON_LEN}",
+                raw_reason.len()
+            ),
+        });
+    }
+    if raw_reason.bytes().any(|byte| byte < 0x20 || byte == 0x7F)
+        || raw_reason.chars().any(char::is_control)
+    {
+        return Err(DesktopError::InvalidCallChain {
+            message: "display-awake hold reason must not contain control characters".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_duration_secs(max_duration_secs: u32) -> Result<(), DesktopError> {
+    if max_duration_secs == 0 || max_duration_secs > MAX_DISPLAY_AWAKE_SECS {
+        return Err(DesktopError::InvalidCallChain {
+            message: format!(
+                "display-awake max_duration_secs {max_duration_secs} must be in 1..={MAX_DISPLAY_AWAKE_SECS}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl DisplayAwakeConfig {
-    /// Construct and validate a bounded [`DisplayAwakeConfig`], sanitizing control characters
-    /// and clamping zero/excessive durations fail-closed (`CS-34`, `CS-37`).
+    /// Construct and validate a bounded [`DisplayAwakeConfig`], rejecting oversized input,
+    /// control characters, empty reasons, and out-of-range durations fail-closed (`CS-34`, `CS-37`).
     pub fn new(reason: impl Into<String>, max_duration_secs: u32) -> Result<Self, DesktopError> {
         let raw_reason = reason.into();
+        validate_reason_bounds_and_controls(&raw_reason)?;
         let trimmed = raw_reason.trim();
         if trimmed.is_empty() {
             return Err(DesktopError::InvalidCallChain {
                 message: "display-awake hold reason must not be empty".to_owned(),
             });
         }
-        if trimmed.len() > MAX_DISPLAY_AWAKE_REASON_LEN {
-            return Err(DesktopError::InvalidCallChain {
-                message: format!(
-                    "display-awake hold reason length {} exceeds max {MAX_DISPLAY_AWAKE_REASON_LEN}",
-                    trimmed.len()
-                ),
-            });
-        }
-        if trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
-            return Err(DesktopError::InvalidCallChain {
-                message: "display-awake hold reason must not contain control characters".to_owned(),
-            });
-        }
-        if max_duration_secs == 0 || max_duration_secs > MAX_DISPLAY_AWAKE_SECS {
-            return Err(DesktopError::InvalidCallChain {
-                message: format!(
-                    "display-awake max_duration_secs {max_duration_secs} must be in 1..={MAX_DISPLAY_AWAKE_SECS}"
-                ),
-            });
-        }
+        validate_duration_secs(max_duration_secs)?;
         Ok(Self {
             reason: trimmed.to_owned(),
             max_duration_secs,
         })
     }
 
-    /// Validate an already-constructed [`DisplayAwakeConfig`].
+    /// Validate an already-constructed [`DisplayAwakeConfig`] directly against `self.reason`
+    /// without trimming away leading/trailing whitespace or control characters (`CS-34`, `CS-37`).
     pub fn validate(&self) -> Result<(), DesktopError> {
-        Self::new(self.reason.clone(), self.max_duration_secs).map(|_| ())
+        validate_reason_bounds_and_controls(&self.reason)?;
+        if self.reason.trim().is_empty() {
+            return Err(DesktopError::InvalidCallChain {
+                message: "display-awake hold reason must not be empty".to_owned(),
+            });
+        }
+        if self.reason != self.reason.trim() {
+            return Err(DesktopError::InvalidCallChain {
+                message: "display-awake hold reason must not have leading or trailing whitespace"
+                    .to_owned(),
+            });
+        }
+        validate_duration_secs(self.max_duration_secs)
     }
 }
 

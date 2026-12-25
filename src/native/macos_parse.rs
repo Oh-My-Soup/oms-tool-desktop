@@ -24,7 +24,7 @@ pub(super) fn build_macos_gesture_jxa(
              $.CGEventPost($.kCGHIDEventTap, ev);"
         ),
         GestureSpec::Click { button, .. } => {
-            let (down, up, btn) = macos_button_constants(*button);
+            let (down, _, up, btn) = macos_button_constants(*button);
             format!(
                 "ObjC.import('CoreGraphics'); \
                  const pt = $.CGPointMake({sx:.2}, {sy:.2}); \
@@ -33,7 +33,7 @@ pub(super) fn build_macos_gesture_jxa(
             )
         }
         GestureSpec::DoubleClick { button, .. } => {
-            let (down, up, btn) = macos_button_constants(*button);
+            let (down, _, up, btn) = macos_button_constants(*button);
             format!(
                 "ObjC.import('CoreGraphics'); \
                  const pt = $.CGPointMake({sx:.2}, {sy:.2}); \
@@ -51,13 +51,13 @@ pub(super) fn build_macos_gesture_jxa(
             let end = mapped_end.unwrap_or(mapped_start);
             let ex = end.logical_x;
             let ey = end.logical_y;
-            let (down, up, btn) = macos_button_constants(*button);
+            let (down, dragged, up, btn) = macos_button_constants(*button);
             format!(
                 "ObjC.import('CoreGraphics'); \
                  const p0 = $.CGPointMake({sx:.2}, {sy:.2}); \
                  const p1 = $.CGPointMake({ex:.2}, {ey:.2}); \
                  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), {down}, p0, {btn})); \
-                 $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseDragged, p1, {btn})); \
+                 $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), {dragged}, p1, {btn})); \
                  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), {up}, p1, {btn}));"
             )
         }
@@ -73,20 +73,25 @@ pub(super) fn build_macos_gesture_jxa(
     }
 }
 
-const fn macos_button_constants(button: MouseButton) -> (&'static str, &'static str, &'static str) {
+const fn macos_button_constants(
+    button: MouseButton,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     match button {
         MouseButton::Left => (
             "$.kCGEventLeftMouseDown",
+            "$.kCGEventLeftMouseDragged",
             "$.kCGEventLeftMouseUp",
             "$.kCGMouseButtonLeft",
         ),
         MouseButton::Right => (
             "$.kCGEventRightMouseDown",
+            "$.kCGEventRightMouseDragged",
             "$.kCGEventRightMouseUp",
             "$.kCGMouseButtonRight",
         ),
         MouseButton::Middle => (
             "$.kCGEventOtherMouseDown",
+            "$.kCGEventOtherMouseDragged",
             "$.kCGEventOtherMouseUp",
             "$.kCGMouseButtonCenter",
         ),

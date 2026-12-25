@@ -254,6 +254,37 @@ impl<R: CommandRunner> MacOsNativeDesktopBackend<R> {
         CommandSpec::new("osascript", args)
     }
 
+    /// Build the `ioreg` [`CommandSpec`] querying the I/O Registry `Root` node for
+    /// `IOConsoleUsers` / `kCGSSessionSecureInputPID` without line truncation (`-w 0`).
+    pub fn build_secure_input_command(&self) -> CommandSpec {
+        CommandSpec::new("ioreg", ["-n", "Root", "-d", "1", "-w", "0"])
+    }
+
+    /// Build the JXA `osascript` command querying connected displays in Quartz top-left
+    /// coordinates (converting `AppKit` bottom-left `NSScreen.frame` origins via the primary
+    /// display height so display bounds align with `list_windows`, `CGEvent`, and
+    /// `screencapture -R`).
+    pub fn build_displays_command(&self) -> CommandSpec {
+        let script = "ObjC.import('AppKit'); \
+            const screens = $.NSScreen.screens; \
+            const primaryH = screens.count > 0 ? screens.objectAtIndex(0).frame.size.height : 0; \
+            const out = []; \
+            for (let i = 0; i < screens.count; i++) { \
+              const s = screens.objectAtIndex(i); \
+              const f = s.frame; const scale = s.backingScaleFactor; \
+              const qx = f.origin.x; const qy = primaryH - (f.origin.y + f.size.height); \
+              out.push({ id: String(i + 1), name: String(s.localizedName.js || ('Display ' + (i + 1))), \
+                x: Math.round(qx), y: Math.round(qy), \
+                width: Math.round(f.size.width), height: Math.round(f.size.height), \
+                scale: Number(scale), pixel_x: Math.max(0, Math.round(qx * scale)), \
+                pixel_y: Math.max(0, Math.round(qy * scale)), \
+                pixel_width: Math.round(f.size.width * scale), pixel_height: Math.round(f.size.height * scale), \
+                is_primary: i === 0 }); \
+            } \
+            JSON.stringify(out);";
+        CommandSpec::new("osascript", ["-l", "JavaScript", "-e", script])
+    }
+
     /// Build the JXA `osascript` command querying a bounded AX UI tree for `window_id` across
     /// all running processes (including unfocused dialogs and `AXSecureTextField` prompts), failing
     /// closed when `window_id` does not match any window (`CS-34`, `R19`).
@@ -305,22 +336,7 @@ impl<R: CommandRunner> MacOsNativeDesktopBackend<R> {
 
 impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
     fn displays(&self) -> Result<Vec<DesktopDisplay>, DesktopError> {
-        let script = "ObjC.import('AppKit'); \
-            const screens = $.NSScreen.screens; \
-            const out = []; \
-            for (let i = 0; i < screens.count; i++) { \
-              const s = screens.objectAtIndex(i); \
-              const f = s.frame; const scale = s.backingScaleFactor; \
-              out.push({ id: String(i + 1), name: String(s.localizedName.js || ('Display ' + (i + 1))), \
-                x: Math.round(f.origin.x), y: Math.round(f.origin.y), \
-                width: Math.round(f.size.width), height: Math.round(f.size.height), \
-                scale: Number(scale), pixel_x: Math.max(0, Math.round(f.origin.x * scale)), \
-                pixel_y: Math.max(0, Math.round(f.origin.y * scale)), \
-                pixel_width: Math.round(f.size.width * scale), pixel_height: Math.round(f.size.height * scale), \
-                is_primary: i === 0 }); \
-            } \
-            JSON.stringify(out);";
-        let spec = CommandSpec::new("osascript", ["-l", "JavaScript", "-e", script]);
+        let spec = self.build_displays_command();
         let out = self.runner.run(&spec)?;
         out.ensure_success(&spec.program)?;
         let displays: Vec<DesktopDisplay> = serde_json::from_str(out.stdout_utf8()?.trim())
@@ -413,13 +429,14 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
         })
     }
 
-    /// Detect macOS secure keyboard entry via `ioreg`, failing closed (`true`) whenever `ioreg`
-    /// is unavailable, fails/times out, exits non-zero, or returns non-UTF-8/empty output (`CS-34`, `R19`).
+    /// Detect macOS secure keyboard entry via `ioreg -n Root -d 1 -w 0`, failing closed (`true`)
+    /// whenever `ioreg` is unavailable, fails/times out, exits non-zero, returns non-UTF-8/empty
+    /// output, omits `IOConsoleUsers`, or reports `kCGSSessionSecureInputPID` (`CS-34`, `R19`).
     fn secure_input_active(&self) -> bool {
         if self.toolchain.ioreg_path.is_none() {
             return true;
         }
-        let spec = CommandSpec::new("ioreg", ["-r", "-c", "IOHIDSystem", "-d", "1"]);
+        let spec = self.build_secure_input_command();
         let Ok(out) = self.runner.run(&spec) else {
             return true;
         };
@@ -432,7 +449,10 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
         if text.trim().is_empty() {
             return true;
         }
-        text.contains("kCGSSessionSecureInputPID") || text.contains("CGSSessionSecureInputPID")
+        if text.contains("kCGSSessionSecureInputPID") || text.contains("CGSSessionSecureInputPID") {
+            return true;
+        }
+        !text.contains("IOConsoleUsers")
     }
 
     fn ax_tree(&self, window_id: &str) -> Result<Vec<AxNode>, DesktopError> {

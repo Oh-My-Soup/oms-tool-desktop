@@ -253,7 +253,9 @@ impl<R: CommandRunner> WindowsNativeDesktopBackend<R> {
 
     /// Build the PowerShell `System.Windows.Automation` menu bar inspection command.
     ///
-    /// Transports `window_id` via Base64 decoding (zero quote interpolation).
+    /// Transports `window_id` via Base64 decoding (zero quote interpolation) and scopes
+    /// `window_id == None` to the Win32 foreground top-level window rather than traversing
+    /// all descendants of `AutomationElement::RootElement`.
     pub fn build_menu_bar_command(&self, window_id: Option<&str>) -> CommandSpec {
         let target_expr = match window_id {
             Some(wid) => ps_utf8_from_base64_expr(wid),
@@ -261,30 +263,47 @@ impl<R: CommandRunner> WindowsNativeDesktopBackend<R> {
         };
         let script = format!(
             "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; \
+             Add-Type -Name NativeMenuWin -Namespace OmsDesktop -MemberDefinition \
+             '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); \
+              [DllImport(\"user32.dll\")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);'; \
              $target = {target_expr}; \
              $maxDepth = {MAX_MENU_DEPTH}; $maxItems = {MAX_MENU_ITEMS}; \
              $root = [System.Windows.Automation.AutomationElement]::RootElement; \
-             $scopeRoot = $root; \
+             $scopeRoot = $null; \
+             $resolvedId = $target; \
              if ($null -ne $target -and $target -ne '') {{ \
                $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition); \
-               $scopeRoot = $null; \
                foreach ($w in $wins) {{ if ([string]$w.Current.NativeWindowHandle -eq $target) {{ $scopeRoot = $w; break }} }} \
                if ($null -eq $scopeRoot) {{ [Console]::Error.WriteLine('window not found'); exit 1 }} \
-             }} \
-             $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuBar); \
-             $bars = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); \
-             $items = @(); \
-             foreach ($bar in $bars) {{ \
-               $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; \
-               $child = $walker.GetFirstChild($bar); \
-               while ($null -ne $child -and $items.Count -lt $maxItems) {{ \
-                 $title = $child.Current.Name; \
-                 if ($title) {{ $items += @{{ title = $title; path = @($title); enabled = [bool]$child.Current.IsEnabled; checked = $false; shortcut = $null; children = @() }} }} \
-                 $child = $walker.GetNextSibling($child); \
+             }} else {{ \
+               $fg = [OmsDesktop.NativeMenuWin]::GetForegroundWindow(); \
+               $fgRoot = if ($fg -ne [IntPtr]::Zero) {{ [OmsDesktop.NativeMenuWin]::GetAncestor($fg, 2) }} else {{ [IntPtr]::Zero }}; \
+               if ($fgRoot -eq [IntPtr]::Zero) {{ $fgRoot = $fg }} \
+               if ($fgRoot -ne [IntPtr]::Zero) {{ \
+                 $resolvedId = [string]$fgRoot.ToInt64(); \
+                 try {{ $scopeRoot = [System.Windows.Automation.AutomationElement]::FromHandle($fgRoot) }} catch {{ $scopeRoot = $null }} \
                }} \
-               break \
              }} \
-             ConvertTo-Json -Depth 10 -Compress @{{ app = $null; window_id = $target; items = $items; truncated = $false }}"
+             $items = @(); \
+             $appName = $null; \
+             if ($null -ne $scopeRoot) {{ \
+               $pidVal = [int]$scopeRoot.Current.ProcessId; \
+               $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue; \
+               if ($null -ne $proc) {{ $appName = $proc.ProcessName }} \
+               $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuBar); \
+               $bars = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); \
+               foreach ($bar in $bars) {{ \
+                 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; \
+                 $child = $walker.GetFirstChild($bar); \
+                 while ($null -ne $child -and $items.Count -lt $maxItems) {{ \
+                   $title = $child.Current.Name; \
+                   if ($title) {{ $items += @{{ title = $title; path = @($title); enabled = [bool]$child.Current.IsEnabled; checked = $false; shortcut = $null; children = @() }} }} \
+                   $child = $walker.GetNextSibling($child); \
+                 }} \
+                 break \
+               }} \
+             }} \
+             ConvertTo-Json -Depth 10 -Compress @{{ app = $appName; window_id = $resolvedId; items = $items; truncated = $false }}"
         );
         self.build_powershell_command(&script)
     }
@@ -322,10 +341,7 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
         let spec = self.build_powershell_command(script);
         let out = self.runner.run(&spec)?;
         out.ensure_success(&spec.program)?;
-        let displays: Vec<DesktopDisplay> = serde_json::from_str(out.stdout_utf8()?.trim())
-            .map_err(|err| {
-                DesktopError::Backend(format!("failed to parse Windows displays JSON: {err}"))
-            })?;
+        let displays = parse_ps_array_or_single::<DesktopDisplay>(&out.stdout_utf8()?)?;
         if displays.is_empty() {
             return Err(DesktopError::Backend(
                 "Windows Screen.AllScreens returned zero displays".to_owned(),

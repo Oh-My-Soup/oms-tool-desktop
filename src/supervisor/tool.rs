@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    apps::{CaptureRegion, normalize_app_key},
+    apps::{CaptureRegion, normalize_app_key, validate_app_identifier},
     keys::{CallChainStep, GestureSpec, is_read_only_call_chain},
     supervisor::{
         backend::DesktopBackend,
@@ -265,8 +265,10 @@ fn check_invocation_capability(
             return Ok(());
         }
         let has_wildcard = has_program_handle(granted, DESKTOP_LAUNCH_APP_CAPABILITY_HANDLE);
-        let has_scoped = app_target
-            .is_some_and(|app| has_program_handle(granted, &desktop_launch_app_handle(app)));
+        let has_scoped = app_target.is_some_and(|app| {
+            validate_app_identifier(app).is_ok()
+                && has_program_handle(granted, &desktop_launch_app_handle(app))
+        });
         if has_wildcard || has_scoped {
             return Ok(());
         }

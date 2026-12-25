@@ -646,7 +646,9 @@ fn macos_detection_and_native_capture_menu_apps_secure_input_and_caffeinate_drop
             "lsappinfo" => Ok(CommandOutput::ok_text(
                 "1) \"Finder\" ASN:0x0-0x1001:\n    bundleID=\"com.apple.finder\"\n    executable path=\"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder\"\n    pid = 410\n2) \"Notes\" ASN:0x0-0x2002:\n    bundleID=\"com.apple.Notes\"\n    pid = 880\n",
             )),
-            "ioreg" => Ok(CommandOutput::ok_text("\"IOHIDIdleTime\" = 1000\n")),
+            "ioreg" => Ok(CommandOutput::ok_text(
+                "+-o Root  <class IORegistryEntry, id 0x100000100, retain 20>\n    \"IOConsoleUsers\" = ({\"kCGSSessionUserNameKey\"=\"oms\",\"kCGSSessionOnConsoleKey\"=Yes})\n",
+            )),
             _ => Ok(CommandOutput::ok_text("")),
         });
 
@@ -973,16 +975,16 @@ fn linux_wayland_ydotool_drag_scroll_wtype_chords_and_wl_copy_paste_command_plan
         model_y: 60.0,
         native_pixel_x: 100.0,
         native_pixel_y: 120.0,
-        logical_x: 50.0,
-        logical_y: 60.0,
+        logical_x: 1970.0,
+        logical_y: 160.0,
     };
     let end = oms_tool_desktop::DisplayMappedPoint {
         model_x: 200.0,
         model_y: 250.0,
         native_pixel_x: 400.0,
         native_pixel_y: 500.0,
-        logical_x: 200.0,
-        logical_y: 250.0,
+        logical_x: 2120.0,
+        logical_y: 350.0,
     };
     backend
         .dispatch_gesture(
@@ -1019,6 +1021,10 @@ fn linux_wayland_ydotool_drag_scroll_wtype_chords_and_wl_copy_paste_command_plan
         .expect("wl-copy paste");
 
     let recorded = runner.recorded_commands();
+    assert!(recorded.iter().any(|cmd| {
+        cmd.program == "ydotool"
+            && cmd.args == vec!["mousemove", "--absolute", "-x", "1970", "-y", "160"]
+    }));
     assert!(
         recorded
             .iter()
@@ -1026,7 +1032,7 @@ fn linux_wayland_ydotool_drag_scroll_wtype_chords_and_wl_copy_paste_command_plan
     );
     assert!(recorded.iter().any(|cmd| {
         cmd.program == "ydotool"
-            && cmd.args == vec!["mousemove", "--absolute", "-x", "400", "-y", "500"]
+            && cmd.args == vec!["mousemove", "--absolute", "-x", "2120", "-y", "350"]
     }));
     assert!(
         recorded

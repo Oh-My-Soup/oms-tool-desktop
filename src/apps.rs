@@ -1,9 +1,12 @@
 //! Application inventory, explicit `R13` app-launch allowlist, OS menu bar inspection types,
 //! and validated rectangular [`CaptureRegion`] geometry (`CS-34`, `CS-37`).
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+};
 
 use crate::types::{AxNode, AxRole, DesktopDisplay, DesktopError};
 
@@ -228,10 +231,102 @@ pub struct LaunchedApp {
 /// Explicit `R13` allowlist governing which applications may be launched by `launch_app`.
 ///
 /// Defaults to **empty** (fail-closed): no application can be launched unless explicitly
-/// allowlisted by ID or name (`CS-34`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// allowlisted by ID or name (`CS-34`). Deserialization validates, normalizes, and enforces
+/// [`MAX_APP_LIST_ENTRIES`] stream-wise so untrusted input cannot bypass allowlist invariants
+/// (`CS-34`, `CS-37`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AppLaunchAllowlist {
     allowed: BTreeSet<String>,
+}
+
+impl<'de> Deserialize<'de> for AppLaunchAllowlist {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Allowed,
+        }
+
+        struct BoundedAllowedSeed;
+
+        impl<'de> DeserializeSeed<'de> for BoundedAllowedSeed {
+            type Value = BTreeSet<String>;
+
+            fn deserialize<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct AllowedSeqVisitor;
+
+                impl<'de> Visitor<'de> for AllowedSeqVisitor {
+                    type Value = BTreeSet<String>;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str(
+                            "a bounded sequence of valid desktop application identifiers",
+                        )
+                    }
+
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut normalized = BTreeSet::new();
+                        let mut seen = 0usize;
+                        while let Some(raw_entry) = seq.next_element::<String>()? {
+                            seen = seen.saturating_add(1);
+                            if seen > MAX_APP_LIST_ENTRIES {
+                                return Err(de::Error::custom(format!(
+                                    "app launch allowlist exceeds max capacity {MAX_APP_LIST_ENTRIES}"
+                                )));
+                            }
+                            validate_app_identifier(&raw_entry).map_err(de::Error::custom)?;
+                            normalized.insert(normalize_app_key(&raw_entry));
+                        }
+                        Ok(normalized)
+                    }
+                }
+
+                deserializer.deserialize_seq(AllowedSeqVisitor)
+            }
+        }
+
+        struct AllowlistVisitor;
+
+        impl<'de> Visitor<'de> for AllowlistVisitor {
+            type Value = AppLaunchAllowlist;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("struct AppLaunchAllowlist")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let allowed = seq
+                    .next_element_seed(BoundedAllowedSeed)?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                Ok(AppLaunchAllowlist { allowed })
+            }
+
+            fn visit_map<V: MapAccess<'de>>(self, mut map: V) -> Result<Self::Value, V::Error> {
+                let mut allowed: Option<BTreeSet<String>> = None;
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Allowed => {
+                            if allowed.is_some() {
+                                return Err(de::Error::duplicate_field("allowed"));
+                            }
+                            allowed = Some(map.next_value_seed(BoundedAllowedSeed)?);
+                        }
+                    }
+                }
+                let allowed = allowed.ok_or_else(|| de::Error::missing_field("allowed"))?;
+                Ok(AppLaunchAllowlist { allowed })
+            }
+        }
+
+        const FIELDS: &[&str] = &["allowed"];
+        deserializer.deserialize_struct("AppLaunchAllowlist", FIELDS, AllowlistVisitor)
+    }
 }
 
 impl AppLaunchAllowlist {
@@ -253,21 +348,25 @@ impl AppLaunchAllowlist {
         Ok(list)
     }
 
-    /// Permit launching `app` (stored normalized as trimmed lowercase for case-insensitive exact matching).
+    /// Permit launching `app` (stored normalized as lowercase for case-insensitive exact matching).
     pub fn allow(&mut self, app: &str) -> Result<(), DesktopError> {
         validate_app_identifier(app)?;
-        if self.allowed.len() >= MAX_APP_LIST_ENTRIES {
+        let key = normalize_app_key(app);
+        if !self.allowed.contains(&key) && self.allowed.len() >= MAX_APP_LIST_ENTRIES {
             return Err(DesktopError::CapabilityDenied {
                 operation: "app_allowlist".to_owned(),
                 reason: format!("app launch allowlist reached max capacity {MAX_APP_LIST_ENTRIES}"),
             });
         }
-        self.allowed.insert(normalize_app_key(app));
+        self.allowed.insert(key);
         Ok(())
     }
 
-    /// True if `app` matches an explicitly allowlisted entry.
+    /// True if `app` is a valid identifier matching an explicitly allowlisted entry.
     pub fn is_allowed(&self, app: &str) -> bool {
+        if validate_app_identifier(app).is_err() {
+            return false;
+        }
         let key = normalize_app_key(app);
         !key.is_empty() && self.allowed.contains(&key)
     }
@@ -302,38 +401,43 @@ pub fn normalize_app_key(app: &str) -> String {
     app.trim().to_ascii_lowercase()
 }
 
-/// Validate an application identifier fail-closed against control characters, NUL bytes,
-/// shell metacharacters, and excessive lengths (`CS-34`, `CS-37`).
+/// Validate an application identifier fail-closed against oversized lengths, control characters,
+/// NUL bytes, leading/trailing whitespace, path traversal, and shell metacharacters without
+/// trimming prior to validation (`CS-34`, `CS-37`).
 pub fn validate_app_identifier(app: &str) -> Result<(), DesktopError> {
-    let trimmed = app.trim();
-    if trimmed.is_empty() {
+    if app.len() > MAX_APP_ID_LEN {
+        return Err(DesktopError::InvalidCallChain {
+            message: format!(
+                "application identifier length {} exceeds max {MAX_APP_ID_LEN}",
+                app.len()
+            ),
+        });
+    }
+    if app.bytes().any(|byte| byte < 0x20 || byte == 0x7F) || app.chars().any(char::is_control) {
+        return Err(DesktopError::InvalidCallChain {
+            message: "application identifier must not contain NUL or control characters".to_owned(),
+        });
+    }
+    if app.trim().is_empty() {
         return Err(DesktopError::InvalidCallChain {
             message: "application identifier must not be empty".to_owned(),
         });
     }
-    if trimmed.len() > MAX_APP_ID_LEN {
+    if app != app.trim() {
         return Err(DesktopError::InvalidCallChain {
-            message: format!(
-                "application identifier length {} exceeds max {MAX_APP_ID_LEN}",
-                trimmed.len()
-            ),
-        });
-    }
-    if trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
-        return Err(DesktopError::InvalidCallChain {
-            message: "application identifier must not contain NUL or ASCII control characters"
+            message: "application identifier must not have leading or trailing whitespace"
                 .to_owned(),
         });
     }
-    if trimmed.contains("..") {
+    if app.contains("..") {
         return Err(DesktopError::InvalidCallChain {
             message: "application identifier must not contain parent-directory traversal `..`"
                 .to_owned(),
         });
     }
-    if trimmed
+    if app
         .chars()
-        .any(|ch| matches!(ch, ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r'))
+        .any(|ch| matches!(ch, ';' | '|' | '&' | '$' | '`' | '>' | '<'))
     {
         return Err(DesktopError::InvalidCallChain {
             message: "application identifier contains disallowed shell metacharacters".to_owned(),

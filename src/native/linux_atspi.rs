@@ -192,13 +192,45 @@ pub(super) fn resolve_atspi_bus_address<R: CommandRunner>(
     Ok(addr)
 }
 
+/// Window metadata hint passed from window-manager listing into AT-SPI2 window matching,
+/// including how many listed windows share the target application so multi-window apps never
+/// fall back to an arbitrary sibling window (`CS-34`, `R19`).
+#[derive(Clone, Copy)]
+pub(super) struct AtspiWindowHint<'a> {
+    pub(super) window: &'a DesktopWindow,
+    pub(super) app_window_count: usize,
+    pub(super) same_app_title_count: usize,
+}
+
+fn select_unique_atspi_candidate(
+    mut candidates: Vec<(String, String)>,
+    window_id: &str,
+) -> Result<(String, String), DesktopError> {
+    if candidates.len() == 1 {
+        candidates
+            .pop()
+            .ok_or_else(|| DesktopError::WindowNotFound {
+                window_id: window_id.to_owned(),
+            })
+    } else {
+        Err(DesktopError::Backend(format!(
+            "ambiguous AT-SPI2 window match for `{window_id}` ({} candidates)",
+            candidates.len()
+        )))
+    }
+}
+
 /// Query the bounded AT-SPI2 accessibility tree for `window_id` by traversing real D-Bus
 /// `org.a11y.atspi.Accessible` objects (`GetChildren`, `GetRoleName`, `Properties.Get`, `GetState`).
+///
+/// Resolves windows unambiguously in priority order (`exact ref` -> `app + title` -> `unique title`
+/// -> `unique untitled window in app` -> `sole window of single-window app`), failing closed on
+/// misses or multi-window ambiguity rather than returning an unrelated sibling window (`CS-34`, `R19`).
 pub(super) fn query_atspi_window_tree<R: CommandRunner>(
     runner: &R,
     ax_tool: LinuxAxTool,
     window_id: &str,
-    window_hint: Option<&DesktopWindow>,
+    window_hint: Option<AtspiWindowHint<'_>>,
     max_depth: usize,
     max_nodes: usize,
 ) -> Result<Vec<AxNode>, DesktopError> {
@@ -223,6 +255,15 @@ pub(super) fn query_atspi_window_tree<R: CommandRunner>(
         return Ok(vec![node]);
     }
 
+    if let Some(hint_ctx) = window_hint {
+        if hint_ctx.same_app_title_count > 1 {
+            return Err(DesktopError::Backend(format!(
+                "ambiguous AT-SPI2 window match for `{window_id}` ({} listed windows share app `{}` and title `{}`)",
+                hint_ctx.same_app_title_count, hint_ctx.window.app, hint_ctx.window.title
+            )));
+        }
+    }
+
     let apps = call_get_children(
         runner,
         ax_tool,
@@ -231,8 +272,13 @@ pub(super) fn query_atspi_window_tree<R: CommandRunner>(
         ATSPI_ROOT_PATH,
     )?;
 
-    let mut matched: Option<(String, String)> = None;
+    let mut exact_ref: Option<(String, String)> = None;
+    let mut exact_app_and_title: Vec<(String, String)> = Vec::new();
+    let mut exact_title_only: Vec<(String, String)> = Vec::new();
+    let mut unique_untitled_in_app: Vec<(String, String)> = Vec::new();
+    let mut sole_window_in_app: Vec<(String, String)> = Vec::new();
     let mut visited_candidates = 0usize;
+
     'outer: for (app_bus, app_path) in apps {
         if visited_candidates >= max_nodes {
             break;
@@ -246,32 +292,65 @@ pub(super) fn query_atspi_window_tree<R: CommandRunner>(
         else {
             continue;
         };
+        let app_win_count = app_windows.len();
         for (win_bus, win_path) in app_windows {
             if visited_candidates >= max_nodes {
                 break 'outer;
             }
             visited_candidates = visited_candidates.saturating_add(1);
             let win_ref = format_atspi_ax_ref(&win_bus, &win_path);
+            if win_ref == window_id {
+                exact_ref = Some((win_bus, win_path));
+                break 'outer;
+            }
             let win_name = call_get_name(runner, ax_tool, &a11y_addr, &win_bus, &win_path)
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            let is_match = win_ref == window_id
-                || (!win_name.is_empty() && win_name == window_id)
-                || window_hint.is_some_and(|hint| {
-                    (!hint.title.is_empty() && win_name == hint.title)
-                        || (!hint.app.is_empty()
-                            && !app_name.is_empty()
-                            && app_name.eq_ignore_ascii_case(&hint.app))
-                });
-            if is_match {
-                matched = Some((win_bus, win_path));
-                break 'outer;
+
+            if let Some(hint_ctx) = window_hint {
+                let hint = hint_ctx.window;
+                let app_matches = !hint.app.is_empty()
+                    && !app_name.is_empty()
+                    && app_name.eq_ignore_ascii_case(&hint.app);
+                if !hint.title.is_empty() {
+                    if win_name == hint.title {
+                        if app_matches {
+                            exact_app_and_title.push((win_bus, win_path));
+                        } else {
+                            exact_title_only.push((win_bus, win_path));
+                        }
+                    } else if app_matches
+                        && win_name.is_empty()
+                        && app_win_count == 1
+                        && hint_ctx.app_window_count <= 1
+                    {
+                        sole_window_in_app.push((win_bus, win_path));
+                    }
+                } else if app_matches {
+                    if win_name.is_empty() {
+                        unique_untitled_in_app.push((win_bus, win_path));
+                    } else if app_win_count == 1 && hint_ctx.app_window_count <= 1 {
+                        sole_window_in_app.push((win_bus, win_path));
+                    }
+                }
+            } else if !win_name.is_empty() && win_name == window_id {
+                exact_title_only.push((win_bus, win_path));
             }
         }
     }
 
-    let Some((target_bus, target_path)) = matched else {
+    let (target_bus, target_path) = if let Some(target) = exact_ref {
+        target
+    } else if !exact_app_and_title.is_empty() {
+        select_unique_atspi_candidate(exact_app_and_title, window_id)?
+    } else if !exact_title_only.is_empty() {
+        select_unique_atspi_candidate(exact_title_only, window_id)?
+    } else if !unique_untitled_in_app.is_empty() {
+        select_unique_atspi_candidate(unique_untitled_in_app, window_id)?
+    } else if !sole_window_in_app.is_empty() {
+        select_unique_atspi_candidate(sole_window_in_app, window_id)?
+    } else {
         return Err(DesktopError::WindowNotFound {
             window_id: window_id.to_owned(),
         });

@@ -15,7 +15,7 @@ use crate::{
     display_awake::{DisplayAwakeConfig, DisplayAwakeHold},
     keys::{GestureSpec, KeychordPolicy, ParsedKeychord, parse_and_validate_keychord},
     native::{
-        linux_atspi::{perform_atspi_ax_action, query_atspi_window_tree},
+        linux_atspi::{AtspiWindowHint, perform_atspi_ax_action, query_atspi_window_tree},
         linux_parse::{
             detect_linux_display_server, first_present, format_int_coord, format_wtype_chord_args,
             format_xdotool_chord, format_ydotool_chord_args, parse_linux_ps_apps,
@@ -378,7 +378,7 @@ impl<R: CommandRunner> LinuxNativeDesktopBackend<R> {
                             .to_owned(),
                     ));
                 }
-                if request.app.trim().starts_with('-') {
+                if request.app.starts_with('-') {
                     return Err(DesktopError::InvalidCallChain {
                         message: "application identifier for `xdg-open` must not start with `-`"
                             .to_owned(),
@@ -455,8 +455,8 @@ impl<R: CommandRunner> LinuxNativeDesktopBackend<R> {
         mapped_start: DisplayMappedPoint,
         mapped_end: Option<DisplayMappedPoint>,
     ) -> Result<(), DesktopError> {
-        let sx = format_int_coord(mapped_start.native_pixel_x);
-        let sy = format_int_coord(mapped_start.native_pixel_y);
+        let sx = format_int_coord(mapped_start.logical_x);
+        let sy = format_int_coord(mapped_start.logical_y);
         let move_spec =
             CommandSpec::new("ydotool", ["mousemove", "--absolute", "-x", &sx, "-y", &sy]);
         self.runner
@@ -478,8 +478,8 @@ impl<R: CommandRunner> LinuxNativeDesktopBackend<R> {
             }
             GestureSpec::Drag { button, .. } => {
                 let end = mapped_end.unwrap_or(mapped_start);
-                let ex = format_int_coord(end.native_pixel_x);
-                let ey = format_int_coord(end.native_pixel_y);
+                let ex = format_int_coord(end.logical_x);
+                let ey = format_int_coord(end.logical_y);
                 let down = CommandSpec::new("ydotool", ["click", ydotool_button_down(*button)]);
                 self.runner.run(&down)?.ensure_success(&down.program)?;
                 let drag =
@@ -552,11 +552,24 @@ impl<R: CommandRunner> LinuxNativeDesktopBackend<R> {
                     .and_then(|out| out.ensure_success(&up.program));
                 mv_res.and(up_res)
             }
-            GestureSpec::Scroll { delta_y, .. } => {
-                let button = if *delta_y < 0 { "4" } else { "5" };
-                let repeats = delta_y.unsigned_abs().clamp(1, 20).to_string();
-                let scroll = CommandSpec::new("xdotool", ["click", "--repeat", &repeats, button]);
-                self.runner.run(&scroll)?.ensure_success(&scroll.program)
+            GestureSpec::Scroll {
+                delta_x, delta_y, ..
+            } => {
+                if *delta_y != 0 {
+                    let button = if *delta_y < 0 { "4" } else { "5" };
+                    let repeats = delta_y.unsigned_abs().clamp(1, 20).to_string();
+                    let scroll =
+                        CommandSpec::new("xdotool", ["click", "--repeat", &repeats, button]);
+                    self.runner.run(&scroll)?.ensure_success(&scroll.program)?;
+                }
+                if *delta_x != 0 {
+                    let button = if *delta_x < 0 { "6" } else { "7" };
+                    let repeats = delta_x.unsigned_abs().clamp(1, 20).to_string();
+                    let scroll =
+                        CommandSpec::new("xdotool", ["click", "--repeat", &repeats, button]);
+                    self.runner.run(&scroll)?.ensure_success(&scroll.program)?;
+                }
+                Ok(())
             }
         }
     }
@@ -680,18 +693,36 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
                     .to_owned(),
             ));
         };
-        let window_hint = if window_id.starts_with("atspi:") {
+        let listed_windows = if window_id.starts_with("atspi:") {
             None
         } else {
-            self.list_windows()
-                .ok()
-                .and_then(|wins| wins.into_iter().find(|win| win.id == window_id))
+            self.list_windows().ok()
         };
+        let window_hint = listed_windows.as_ref().and_then(|wins| {
+            let target = wins.iter().find(|win| win.id == window_id)?;
+            let app_window_count = wins
+                .iter()
+                .filter(|win| !target.app.is_empty() && win.app.eq_ignore_ascii_case(&target.app))
+                .count();
+            let same_app_title_count = wins
+                .iter()
+                .filter(|win| {
+                    !target.app.is_empty()
+                        && win.app.eq_ignore_ascii_case(&target.app)
+                        && win.title == target.title
+                })
+                .count();
+            Some(AtspiWindowHint {
+                window: target,
+                app_window_count,
+                same_app_title_count,
+            })
+        });
         query_atspi_window_tree(
             &self.runner,
             ax_tool,
             window_id,
-            window_hint.as_ref(),
+            window_hint,
             self.max_ax_depth,
             self.max_ax_nodes,
         )

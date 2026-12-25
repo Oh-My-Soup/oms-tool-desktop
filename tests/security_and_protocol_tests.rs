@@ -164,7 +164,9 @@ fn macos_ax_tree_inspects_unfocused_processes_without_frontmost_or_first_window_
         .with_tool("osascript", "/usr/bin/osascript")
         .with_tool("ioreg", "/usr/sbin/ioreg")
         .with_handler(|spec: &CommandSpec| match spec.program.as_str() {
-            "ioreg" => Ok(CommandOutput::ok_text("\"IOHIDIdleTime\" = 42\n")),
+            "ioreg" => Ok(CommandOutput::ok_text(
+                "+-o Root  <class IORegistryEntry, id 0x100000100, retain 20>\n    \"IOConsoleUsers\" = ({\"kCGSSessionUserNameKey\"=\"oms\",\"kCGSSessionOnConsoleKey\"=Yes})\n",
+            )),
             "osascript" => {
                 let joined = spec.args.join(" ");
                 if joined.contains("applicationProcesses") {
@@ -209,6 +211,10 @@ fn macos_ax_tree_inspects_unfocused_processes_without_frontmost_or_first_window_
         });
 
     let backend = MacOsNativeDesktopBackend::detect_with_runner(runner).expect("detect");
+    assert!(
+        !backend.secure_input_active(),
+        "clean IOConsoleUsers without SecureInputPID must report false so AXSecureTextField is exercised"
+    );
     let ax_cmd = backend.build_ax_tree_command("200-0");
     let script = ax_cmd.args.get(3).map_or("", String::as_str);
     assert!(
