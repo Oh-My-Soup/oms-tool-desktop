@@ -130,32 +130,145 @@ fn linux_wayland_captures_fullscreen_region_and_runs_display_awake_drop_release(
                 })
                 .to_string(),
             )),
-            "busctl" => Ok(CommandOutput::ok_text(
-                json!([
-                    {
-                        "ax_ref": "w1",
-                        "role": "frame",
-                        "title": "Wayland Editor",
-                        "children": [
-                            {
-                                "ax_ref": "mb1",
-                                "role": "menu-bar",
-                                "children": [
-                                    {
-                                        "ax_ref": "m1",
-                                        "role": "menu",
-                                        "title": "File",
-                                        "children": [
-                                            { "ax_ref": "mi1", "role": "menu-item", "title": "Save", "description": "Ctrl+S" }
-                                        ]
-                                    }
-                                ]
-                            }
-                        ]
+            "busctl" => {
+                let args_joined = spec.args.join(" ");
+                if args_joined.contains("GetAddress") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "s", "data": ["unix:path=/run/user/1000/at-spi/bus_0"]})
+                            .to_string(),
+                    ))
+                } else if args_joined.contains("org.a11y.atspi.Registry")
+                    && args_joined.contains("GetChildren")
+                {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "a(so)", "data": [[
+                            [":1.42", "/org/a11y/atspi/accessible/app1"]
+                        ]]})
+                        .to_string(),
+                    ))
+                } else if args_joined.contains("/org/a11y/atspi/accessible/app1 ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.42", "/org/a11y/atspi/accessible/win1"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else if args_joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "org.oms.Editor"}]})
+                                .to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["application"]}).to_string(),
+                        ))
                     }
-                ])
-                .to_string(),
-            )),
+                } else if args_joined.contains("/org/a11y/atspi/accessible/win1 ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.42", "/org/a11y/atspi/accessible/mb1"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else if args_joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["frame"]}).to_string(),
+                        ))
+                    } else if args_joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "Wayland Editor"}]})
+                                .to_string(),
+                        ))
+                    } else if args_joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[]]}).to_string(),
+                        ))
+                    }
+                } else if args_joined.contains("/org/a11y/atspi/accessible/mb1 ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.42", "/org/a11y/atspi/accessible/m1"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else if args_joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["menu bar"]}).to_string(),
+                        ))
+                    } else if args_joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": ""}]}).to_string(),
+                        ))
+                    } else if args_joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[]]}).to_string(),
+                        ))
+                    }
+                } else if args_joined.contains("/org/a11y/atspi/accessible/m1 ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.42", "/org/a11y/atspi/accessible/mi1"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else if args_joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["menu"]}).to_string(),
+                        ))
+                    } else if args_joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "File"}]})
+                                .to_string(),
+                        ))
+                    } else if args_joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[]]}).to_string(),
+                        ))
+                    }
+                } else if args_joined.contains("/org/a11y/atspi/accessible/mi1 ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[]]}).to_string(),
+                        ))
+                    } else if args_joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["menu item"]}).to_string(),
+                        ))
+                    } else if args_joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "Save"}]})
+                                .to_string(),
+                        ))
+                    } else if args_joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[["click", "Activate Save", ""]]]})
+                                .to_string(),
+                        ))
+                    }
+                } else {
+                    Ok(CommandOutput::err(1, "unexpected busctl call"))
+                }
+            }
             "grim" => {
                 if spec.args.iter().any(|arg| arg == "-g") {
                     Ok(CommandOutput::ok_bytes(region_clone.clone()))
@@ -244,7 +357,8 @@ fn linux_wayland_captures_fullscreen_region_and_runs_display_awake_drop_release(
         })
     );
     assert!(commands.iter().any(|cmd| {
-        cmd.program == "gtk-launch" && cmd.args == vec!["org.gnome.Calculator", "--solve", "2+2"]
+        cmd.program == "gtk-launch"
+            && cmd.args == vec!["--", "org.gnome.Calculator", "--solve", "2+2"]
     }));
 }
 
@@ -263,38 +377,77 @@ fn linux_x11_dispatches_xdotool_input_and_bounds_atspi_depth_while_redacting_pas
                 "Screen 0: minimum 320 x 200\nHDMI-1 connected primary 1920x1080+0+0 normal\n",
             )),
             "wmctrl" => Ok(CommandOutput::ok_text(
-                "0x02400003  0 5555   10   20  800  600 host X11 Terminal\n",
+                "0x02400003  0 5555   10   20  800  600 xterm.XTerm host X11 Terminal\n",
             )),
             "xdotool" if spec.args.first().map(String::as_str) == Some("getactivewindow") => {
                 Ok(CommandOutput::ok_text("37748739\n"))
             }
-            "gdbus" => Ok(CommandOutput::ok_text(
-                json!([
-                    {
-                        "ax_ref": "root",
-                        "role": "frame",
-                        "title": "Deep Tree",
-                        "children": [
-                            {
-                                "ax_ref": "lvl1",
-                                "role": "panel",
-                                "children": [
-                                    {
-                                        "ax_ref": "pwd",
-                                        "role": "password-text",
-                                        "title": "Vault Password",
-                                        "value": "super-secret-value",
-                                        "children": [
-                                            { "ax_ref": "too-deep", "role": "label", "title": "Pruned" }
-                                        ]
-                                    }
-                                ]
-                            }
-                        ]
+            "gdbus" => {
+                let args_joined = spec.args.join(" ");
+                if args_joined.contains("org.a11y.Bus.GetAddress") {
+                    Ok(CommandOutput::ok_text(
+                        "('unix:path=/run/user/1000/at-spi/bus_1',)\n",
+                    ))
+                } else if args_joined.contains("org.a11y.atspi.Registry")
+                    && args_joined.contains("GetChildren")
+                {
+                    Ok(CommandOutput::ok_text(
+                        "([(':1.99', objectpath '/org/a11y/atspi/accessible/app')],)\n",
+                    ))
+                } else if args_joined.contains("/org/a11y/atspi/accessible/app ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            "([(':1.99', objectpath '/org/a11y/atspi/accessible/root')],)\n",
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text("(<'XTerm'>,)\n"))
                     }
-                ])
-                .to_string(),
-            )),
+                } else if args_joined.contains("/org/a11y/atspi/accessible/root ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            "([(':1.99', objectpath '/org/a11y/atspi/accessible/lvl1')],)\n",
+                        ))
+                    } else if args_joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text("('frame',)\n"))
+                    } else if args_joined.contains("Properties.Get") {
+                        Ok(CommandOutput::ok_text("(<'X11 Terminal'>,)\n"))
+                    } else if args_joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text("([uint32 256, 0],)\n"))
+                    } else {
+                        Ok(CommandOutput::ok_text("(@a(sss) [],)\n"))
+                    }
+                } else if args_joined.contains("/org/a11y/atspi/accessible/lvl1 ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            "([(':1.99', objectpath '/org/a11y/atspi/accessible/pwd')],)\n",
+                        ))
+                    } else if args_joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text("('panel',)\n"))
+                    } else if args_joined.contains("Properties.Get") {
+                        Ok(CommandOutput::ok_text("(<'Content'>,)\n"))
+                    } else if args_joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text("([uint32 256, 0],)\n"))
+                    } else {
+                        Ok(CommandOutput::ok_text("(@a(sss) [],)\n"))
+                    }
+                } else if args_joined.contains("/org/a11y/atspi/accessible/pwd ") {
+                    if args_joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            "([(':1.99', objectpath '/org/a11y/atspi/accessible/too_deep')],)\n",
+                        ))
+                    } else if args_joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text("('password text',)\n"))
+                    } else if args_joined.contains("Properties.Get") {
+                        Ok(CommandOutput::ok_text("(<'Vault Password'>,)\n"))
+                    } else if args_joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text("([uint32 4352, 0],)\n"))
+                    } else {
+                        Ok(CommandOutput::ok_text("(@a(sss) [],)\n"))
+                    }
+                } else {
+                    Ok(CommandOutput::err(1, "unexpected gdbus call"))
+                }
+            }
             _ => Ok(CommandOutput::ok_text("")),
         });
 
@@ -310,19 +463,25 @@ fn linux_x11_dispatches_xdotool_input_and_bounds_atspi_depth_while_redacting_pas
     let windows = backend.list_windows().expect("wmctrl windows");
     assert_eq!(windows.len(), 1);
     assert!(windows[0].focused);
+    assert_eq!(windows[0].app, "XTerm");
     assert_eq!(windows[0].title, "X11 Terminal");
 
-    // Verify AT-SPI2 depth bound (depth 0 -> 1 -> 2, so depth 3 `too-deep` is pruned) AND password redaction
+    // Verify AT-SPI2 depth bound (depth 0 -> 1 -> 2, so depth 3 `too_deep` is pruned) AND password redaction
     let tree = backend.ax_tree("0x02400003").expect("gdbus ax_tree");
-    let pwd = tree[0].find_by_ref("pwd").expect("pwd node at depth 2");
+    let pwd = tree[0]
+        .find_by_ref("atspi::1.99:/org/a11y/atspi/accessible/pwd")
+        .expect("pwd node at depth 2");
     assert_eq!(pwd.role, AxRole::PasswordText);
     assert!(pwd.is_secure);
+    assert!(pwd.focused);
     assert_eq!(
         pwd.value, None,
         "AT-SPI2 parser must never retain password values"
     );
     assert!(
-        tree[0].find_by_ref("too-deep").is_none(),
+        tree[0]
+            .find_by_ref("atspi::1.99:/org/a11y/atspi/accessible/too_deep")
+            .is_none(),
         "nodes deeper than max_ax_depth must be pruned"
     );
 
@@ -365,7 +524,9 @@ fn linux_x11_dispatches_xdotool_input_and_bounds_atspi_depth_while_redacting_pas
             .any(|cmd| { cmd.program == "xdotool" && cmd.args == vec!["click", "3"] })
     );
     assert!(recorded.iter().any(|cmd| {
-        cmd.program == "xdotool" && cmd.args == vec!["type", "--clearmodifiers", "--", "-flag text"]
+        cmd.program == "xdotool"
+            && cmd.args == vec!["type", "--clearmodifiers", "--file", "-"]
+            && cmd.stdin.as_deref() == Some(b"-flag text".as_slice())
     }));
     assert!(recorded.iter().any(|cmd| {
         cmd.program == "xclip"
@@ -555,9 +716,11 @@ fn macos_detection_and_native_capture_menu_apps_secure_input_and_caffeinate_drop
     }));
     assert!(cmds.iter().any(|cmd| {
         cmd.program == "osascript"
-            && cmd
+            && cmd.stdin.as_deref() == Some(b"hello \"quoted\" world".as_slice())
+            && !cmd
                 .args
-                .ends_with(&["--".to_owned(), "hello \"quoted\" world".to_owned()])
+                .iter()
+                .any(|arg| arg.contains("hello \"quoted\" world"))
     }));
 }
 
@@ -729,9 +892,8 @@ fn windows_powershell_capture_uia_apps_menu_bar_and_execution_state_drop_release
 
     let cmds = runner.recorded_commands();
     assert!(cmds.iter().any(|cmd| {
-        cmd.args
-            .last()
-            .is_some_and(|script| script.contains("a{+}b{(}c{)}''d"))
+        cmd.stdin.as_deref() == Some(b"a{+}b{(}c{)}'d".as_slice())
+            && !cmd.args.iter().any(|arg| arg.contains("a{+}b{(}c{)}"))
     }));
 }
 
@@ -874,11 +1036,11 @@ fn linux_wayland_ydotool_drag_scroll_wtype_chords_and_wl_copy_paste_command_plan
     assert!(recorded.iter().any(|cmd| {
         cmd.program == "ydotool" && cmd.args == vec!["mousemove", "--wheel", "-x", "0", "-y", "-3"]
     }));
-    assert!(
-        recorded
-            .iter()
-            .any(|cmd| { cmd.program == "wtype" && cmd.args == vec!["--", "wayland text"] })
-    );
+    assert!(recorded.iter().any(|cmd| {
+        cmd.program == "wtype"
+            && cmd.args == vec!["-"]
+            && cmd.stdin.as_deref() == Some(b"wayland text".as_slice())
+    }));
     assert!(recorded.iter().any(|cmd| {
         cmd.program == "wl-copy" && cmd.stdin.as_deref() == Some(b"wayland clipboard".as_slice())
     }));
