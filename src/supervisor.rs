@@ -13,6 +13,7 @@ mod tool;
 mod tool_dispatch;
 
 pub use backend::DesktopBackend;
+pub(crate) use backend::intersect_window_with_display;
 pub use expectation::ExpectCondition;
 pub use screenshot::{DesktopRegionScreenshot, DesktopWindowScreenshot};
 pub use session::{

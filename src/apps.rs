@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{AxNode, AxRole, DesktopError};
+use crate::types::{AxNode, AxRole, DesktopDisplay, DesktopError};
 
 /// Maximum number of applications returned by `list_apps` (`CS-37`).
 pub const MAX_APP_LIST_ENTRIES: usize = 512;
@@ -64,6 +64,54 @@ impl CaptureRegion {
             .ok_or_else(|| DesktopError::InvalidCoordinate {
                 message: "capture region bottom extent overflowed".to_owned(),
             })?;
+        Ok(())
+    }
+
+    /// Validate that this capture region lies strictly within `display`'s logical bounds
+    /// (`CS-34`, `CS-36`).
+    pub(crate) fn validate_within_display(
+        self,
+        display: &DesktopDisplay,
+    ) -> Result<(), DesktopError> {
+        self.validate()?;
+        let disp_left = i64::from(display.x);
+        let disp_top = i64::from(display.y);
+        let disp_right = disp_left
+            .checked_add(i64::from(display.width))
+            .ok_or_else(|| DesktopError::InvalidCoordinate {
+                message: format!("display `{}` right extent overflowed", display.id),
+            })?;
+        let disp_bottom = disp_top
+            .checked_add(i64::from(display.height))
+            .ok_or_else(|| DesktopError::InvalidCoordinate {
+                message: format!("display `{}` bottom extent overflowed", display.id),
+            })?;
+
+        let reg_left = i64::from(self.x);
+        let reg_top = i64::from(self.y);
+        let reg_right = reg_left + i64::from(self.width);
+        let reg_bottom = reg_top + i64::from(self.height);
+
+        if reg_left < disp_left
+            || reg_top < disp_top
+            || reg_right > disp_right
+            || reg_bottom > disp_bottom
+        {
+            return Err(DesktopError::InvalidCoordinate {
+                message: format!(
+                    "capture region ({}, {}, {}x{}) is outside display `{}` logical bounds ({}, {}, {}x{})",
+                    self.x,
+                    self.y,
+                    self.width,
+                    self.height,
+                    display.id,
+                    display.x,
+                    display.y,
+                    display.width,
+                    display.height
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -316,6 +364,52 @@ pub struct MenuBarSnapshot {
     pub window_id: Option<String>,
     pub items: Vec<MenuBarItem>,
     pub truncated: bool,
+}
+
+impl MenuBarSnapshot {
+    /// Parse a native menu bar JSON payload and enforce [`MAX_MENU_DEPTH`] and
+    /// [`MAX_MENU_ITEMS`] bounds (`CS-37`, `CS-85`).
+    pub(crate) fn parse_bounded_json(
+        stdout: &str,
+        platform_label: &str,
+    ) -> Result<Self, DesktopError> {
+        let mut snapshot: Self = serde_json::from_str(stdout.trim()).map_err(|err| {
+            DesktopError::Backend(format!(
+                "failed to parse {platform_label} menu bar JSON: {err}"
+            ))
+        })?;
+        let mut remaining = MAX_MENU_ITEMS;
+        let mut truncated = snapshot.truncated;
+        snapshot.items = bound_menu_bar_items(snapshot.items, 0, &mut remaining, &mut truncated);
+        snapshot.truncated = truncated;
+        Ok(snapshot)
+    }
+}
+
+fn bound_menu_bar_items(
+    items: Vec<MenuBarItem>,
+    depth: usize,
+    remaining: &mut usize,
+    truncated: &mut bool,
+) -> Vec<MenuBarItem> {
+    if depth >= MAX_MENU_DEPTH {
+        if !items.is_empty() {
+            *truncated = true;
+        }
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for mut item in items {
+        if *remaining == 0 {
+            *truncated = true;
+            break;
+        }
+        *remaining = remaining.saturating_sub(1);
+        item.children =
+            bound_menu_bar_items(item.children, depth.saturating_add(1), remaining, truncated);
+        out.push(item);
+    }
+    out
 }
 
 /// Extract a bounded [`MenuBarSnapshot`] from an accessibility tree (`MenuBar` / `Menu` / `MenuItem`).

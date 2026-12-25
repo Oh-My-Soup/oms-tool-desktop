@@ -53,17 +53,25 @@ impl EscapeTakeoverState {
     }
 
     fn trip(&self, reason: String) {
+        // Hold `self.reason` across updating `(reason, escape_count, cancelled)` so
+        // `acknowledge_and_reset` can never interleave and wipe a concurrently tripped reason,
+        // while fast readers (`is_triggered`, `escape_count`) stay lock-free.
         if let Ok(mut guard) = self.reason.lock() {
             *guard = Some(reason);
+            let _prev =
+                self.escape_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        Some(current.saturating_add(1))
+                    });
+            self.cancelled.store(true, Ordering::Release);
+        } else {
+            let _prev =
+                self.escape_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        Some(current.saturating_add(1))
+                    });
+            self.cancelled.store(true, Ordering::Release);
         }
-        // Increment count before storing `cancelled = true` with Release ordering so readers
-        // observing `is_triggered() == true` always observe the updated count and reason.
-        let _prev = self
-            .escape_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                Some(current.saturating_add(1))
-            });
-        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -200,9 +208,6 @@ impl EscapeTakeoverGuard {
     /// Poll an attached monitor (if any). If the monitor reports Escape or fails, immediately
     /// trips the cancellation flag fail-safe!
     pub fn poll_monitor(&self) {
-        if self.is_triggered() {
-            return;
-        }
         let poll_result = if let Ok(slot) = self.state.monitor.lock() {
             slot.as_ref().map(|handle| handle.poll())
         } else {
@@ -260,6 +265,15 @@ impl EscapeTakeoverGuard {
     /// [`Self::escape_count`]. If a newer physical Escape happened concurrently, fails closed so
     /// fresh user interruptions are never lost!
     pub fn acknowledge_and_reset(&self, acknowledged_count: u64) -> Result<(), DesktopError> {
+        self.poll_monitor();
+        let mut reason_guard = self.state.reason.lock().map_err(|_| {
+            self.state.cancelled.store(true, Ordering::Release);
+            DesktopError::UserTakeoverActive {
+                takeover_epoch: 0,
+                requested_epoch: 0,
+                reason: "escape takeover guard state lock poisoned (fail-safe)".to_owned(),
+            }
+        })?;
         let current = self.escape_count();
         if current != acknowledged_count {
             return Err(DesktopError::UserTakeoverActive {
@@ -270,20 +284,10 @@ impl EscapeTakeoverGuard {
                 ),
             });
         }
+        // Holding `reason_guard` serializes against `trip()`, so a concurrent physical Escape
+        // or custom-reason trip cannot be cleared or lost while resetting.
+        *reason_guard = None;
         self.state.cancelled.store(false, Ordering::Release);
-        // Re-check after clearing so a concurrent physical Escape cannot be swallowed.
-        if self.escape_count() != acknowledged_count {
-            self.state.cancelled.store(true, Ordering::Release);
-            return Err(DesktopError::UserTakeoverActive {
-                takeover_epoch: 0,
-                requested_epoch: 0,
-                reason: "concurrent physical Escape detected while acknowledging takeover"
-                    .to_owned(),
-            });
-        }
-        if let Ok(mut guard) = self.state.reason.lock() {
-            *guard = None;
-        }
         Ok(())
     }
 

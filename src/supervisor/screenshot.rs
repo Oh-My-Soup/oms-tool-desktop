@@ -3,7 +3,7 @@
 
 use base64::Engine as _;
 use oms_contracts::{BlobRef, ContentBlock, ContentDigest, ToolArtifact};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -14,29 +14,106 @@ use crate::{
     },
     png_codec::{PNG_MEDIA_TYPE, ScreenshotImageRef},
     supervisor::{
-        backend::DesktopBackend,
+        backend::{DesktopBackend, intersect_window_with_display},
         session::{DesktopScreenshot, DesktopSupervisor},
     },
     types::{CapturedFrame, DesktopDisplay, DesktopError, DisplaySelector},
 };
 
+#[derive(Serialize)]
+struct ImageRefMetadata<'a> {
+    blob_ref: &'a BlobRef,
+    digest: &'a ContentDigest,
+    media_type: &'a str,
+    width: u32,
+    height: u32,
+    byte_size: u64,
+}
+
+fn serialize_image_ref_metadata<S: Serializer>(
+    image_ref: &ScreenshotImageRef,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    ImageRefMetadata {
+        blob_ref: &image_ref.blob_ref,
+        digest: &image_ref.digest,
+        media_type: &image_ref.media_type,
+        width: image_ref.width,
+        height: image_ref.height,
+        byte_size: image_ref.byte_size,
+    }
+    .serialize(serializer)
+}
+
 /// Multimodal coordinate-safe screenshot artifact returned by [`DesktopSupervisor::capture_region`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Serializes `image_ref` metadata without duplicating `screenshot.png_base64`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DesktopRegionScreenshot {
     pub region: CaptureRegion,
     pub screenshot: DesktopScreenshot,
+    #[serde(serialize_with = "serialize_image_ref_metadata")]
     pub image_ref: ScreenshotImageRef,
 }
 
+impl<'de> Deserialize<'de> for DesktopRegionScreenshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            region: CaptureRegion,
+            screenshot: DesktopScreenshot,
+            image_ref: ScreenshotImageRef,
+        }
+        let mut raw = Raw::deserialize(deserializer)?;
+        if raw.image_ref.png_base64.is_empty() {
+            raw.image_ref.png_base64 = raw.screenshot.png_base64.clone();
+        }
+        Ok(Self {
+            region: raw.region,
+            screenshot: raw.screenshot,
+            image_ref: raw.image_ref,
+        })
+    }
+}
+
 /// Multimodal coordinate-safe screenshot artifact returned by [`DesktopSupervisor::capture_window`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Serializes `image_ref` metadata without duplicating `screenshot.png_base64`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DesktopWindowScreenshot {
     pub window_id: String,
     pub window_title: String,
     pub window_app: String,
     pub region: CaptureRegion,
     pub screenshot: DesktopScreenshot,
+    #[serde(serialize_with = "serialize_image_ref_metadata")]
     pub image_ref: ScreenshotImageRef,
+}
+
+impl<'de> Deserialize<'de> for DesktopWindowScreenshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            window_id: String,
+            window_title: String,
+            window_app: String,
+            region: CaptureRegion,
+            screenshot: DesktopScreenshot,
+            image_ref: ScreenshotImageRef,
+        }
+        let mut raw = Raw::deserialize(deserializer)?;
+        if raw.image_ref.png_base64.is_empty() {
+            raw.image_ref.png_base64 = raw.screenshot.png_base64.clone();
+        }
+        Ok(Self {
+            window_id: raw.window_id,
+            window_title: raw.window_title,
+            window_app: raw.window_app,
+            region: raw.region,
+            screenshot: raw.screenshot,
+            image_ref: raw.image_ref,
+        })
+    }
 }
 
 impl DesktopScreenshot {
@@ -112,8 +189,9 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         let captured = self.backend.capture_raw_frame(display_id)?;
         // A password prompt can open while the frame is taken, and then it can be in the picture.
         self.check_capture_secure_freeze("capture_frame")?;
-        let (screenshot, image_ref) = self.encode_screenshot(captured, false)?;
+        let (screenshot, image_ref) = encode_screenshot(captured, false)?;
         self.record_image_ref_blob(&image_ref)?;
+        self.set_last_transform(screenshot.transform);
         Ok(screenshot)
     }
 
@@ -161,10 +239,11 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         let was_secure = already_secure || self.detect_capture_secure_reason().is_some();
         let captured = self.backend.capture_raw_frame(display_id)?;
         let redact = was_secure || self.detect_capture_secure_reason().is_some();
-        let (screenshot, image_ref) = self.encode_screenshot(captured, redact)?;
+        let (screenshot, image_ref) = encode_screenshot(captured, redact)?;
         if !screenshot.redacted {
             self.record_image_ref_blob(&image_ref)?;
         }
+        self.set_last_transform(screenshot.transform);
         Ok(screenshot)
     }
 
@@ -213,10 +292,11 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             COORDINATE_SAFE_MAX_CAPTURE_HEIGHT,
         )?;
         let (screenshot, image_ref) =
-            self.encode_frame_with_transform(&display.id, &raw_frame, transform, redact)?;
+            encode_frame_with_transform(&display.id, &raw_frame, transform, redact)?;
         if !screenshot.redacted {
             self.record_image_ref_blob(&image_ref)?;
         }
+        self.set_last_transform(screenshot.transform);
         Ok(DesktopRegionScreenshot {
             region,
             screenshot,
@@ -255,28 +335,24 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             redact = true;
         }
 
-        let region = CaptureRegion {
-            x: window.x,
-            y: window.y,
-            width: window.width.max(1),
-            height: window.height.max(1),
-        };
+        let region = intersect_window_with_display(&window, &display)?;
         let transform = CoordinateTransform::new(
             raw_frame.width,
             raw_frame.height,
-            window.x,
-            window.y,
-            window.width.max(1),
-            window.height.max(1),
+            region.x,
+            region.y,
+            region.width,
+            region.height,
             display.scale,
             COORDINATE_SAFE_MAX_CAPTURE_WIDTH,
             COORDINATE_SAFE_MAX_CAPTURE_HEIGHT,
         )?;
         let (screenshot, image_ref) =
-            self.encode_frame_with_transform(&display.id, &raw_frame, transform, redact)?;
+            encode_frame_with_transform(&display.id, &raw_frame, transform, redact)?;
         if !screenshot.redacted {
             self.record_image_ref_blob(&image_ref)?;
         }
+        self.set_last_transform(screenshot.transform);
         Ok(DesktopWindowScreenshot {
             window_id: window.id,
             window_title: window.title,
@@ -286,64 +362,61 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             image_ref,
         })
     }
+}
 
-    /// Scale a captured display frame for the model. From now on, pointer coordinates refer to it.
-    pub(super) fn encode_screenshot(
-        &mut self,
-        (display, raw_frame): (DesktopDisplay, CapturedFrame),
-        redact_pixels: bool,
-    ) -> Result<(DesktopScreenshot, ScreenshotImageRef), DesktopError> {
-        let transform = CoordinateTransform::for_display_coordinate_safe(&display)?;
-        self.encode_frame_with_transform(&display.id, &raw_frame, transform, redact_pixels)
-    }
+/// Scale a captured display frame for the model without mutating `last_transform` until
+/// blob persistence succeeds.
+fn encode_screenshot(
+    (display, raw_frame): (DesktopDisplay, CapturedFrame),
+    redact_pixels: bool,
+) -> Result<(DesktopScreenshot, ScreenshotImageRef), DesktopError> {
+    let transform = CoordinateTransform::for_display_coordinate_safe(&display)?;
+    encode_frame_with_transform(&display.id, &raw_frame, transform, redact_pixels)
+}
 
-    fn encode_frame_with_transform(
-        &mut self,
-        display_id: &str,
-        raw_frame: &CapturedFrame,
-        transform: CoordinateTransform,
-        redact_pixels: bool,
-    ) -> Result<(DesktopScreenshot, ScreenshotImageRef), DesktopError> {
-        let scaled_frame = if redact_pixels {
-            let mut scrubbed = CapturedFrame::solid(
-                transform.model_width,
-                transform.model_height,
-                [0, 0, 0, 255],
-            )?;
-            scrubbed.redacted = true;
-            scrubbed
-        } else {
-            downscale_rgba_frame(raw_frame, &transform)?
-        };
+fn encode_frame_with_transform(
+    display_id: &str,
+    raw_frame: &CapturedFrame,
+    transform: CoordinateTransform,
+    redact_pixels: bool,
+) -> Result<(DesktopScreenshot, ScreenshotImageRef), DesktopError> {
+    let scaled_frame = if redact_pixels {
+        let mut scrubbed = CapturedFrame::solid(
+            transform.model_width,
+            transform.model_height,
+            [0, 0, 0, 255],
+        )?;
+        scrubbed.redacted = true;
+        scrubbed
+    } else {
+        downscale_rgba_frame(raw_frame, &transform)?
+    };
 
-        let png_bytes = scaled_frame.encode_png()?;
-        let mut hasher = Sha256::new();
-        hasher.update(&png_bytes);
-        let sha256_hex = hex_encode(&hasher.finalize());
-        let png_byte_size = png_bytes.len();
-        let image_ref = ScreenshotImageRef::from_png_bytes(png_bytes)?;
-        let png_base64 = image_ref.png_base64.clone();
+    let png_bytes = scaled_frame.encode_png()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&png_bytes);
+    let sha256_hex = hex_encode(&hasher.finalize());
+    let png_byte_size = png_bytes.len();
+    let image_ref = ScreenshotImageRef::from_png_bytes(png_bytes)?;
+    let png_base64 = image_ref.png_base64.clone();
 
-        self.set_last_transform(transform);
-
-        let screenshot = DesktopScreenshot {
-            display_id: display_id.to_owned(),
-            native_width: transform.native_pixel_width,
-            native_height: transform.native_pixel_height,
-            model_width: transform.model_width,
-            model_height: transform.model_height,
-            dpi_scale: transform.dpi_scale,
-            coordinate_safe: transform.model_width <= COORDINATE_SAFE_MAX_CAPTURE_WIDTH
-                && transform.model_height <= COORDINATE_SAFE_MAX_CAPTURE_HEIGHT,
-            redacted: scaled_frame.redacted,
-            media_type: PNG_MEDIA_TYPE.to_owned(),
-            png_byte_size,
-            sha256_hex,
-            png_base64,
-            transform,
-        };
-        Ok((screenshot, image_ref))
-    }
+    let screenshot = DesktopScreenshot {
+        display_id: display_id.to_owned(),
+        native_width: transform.native_pixel_width,
+        native_height: transform.native_pixel_height,
+        model_width: transform.model_width,
+        model_height: transform.model_height,
+        dpi_scale: transform.dpi_scale,
+        coordinate_safe: transform.model_width <= COORDINATE_SAFE_MAX_CAPTURE_WIDTH
+            && transform.model_height <= COORDINATE_SAFE_MAX_CAPTURE_HEIGHT,
+        redacted: scaled_frame.redacted,
+        media_type: PNG_MEDIA_TYPE.to_owned(),
+        png_byte_size,
+        sha256_hex,
+        png_base64,
+        transform,
+    };
+    Ok((screenshot, image_ref))
 }
 
 #[expect(

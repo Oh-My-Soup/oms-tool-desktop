@@ -307,7 +307,10 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                 actual_epoch: new_owner_epoch,
             });
         }
-        if self.escape_guard.is_triggered() {
+        self.escape_guard.poll_monitor();
+        if self.escape_guard.is_triggered()
+            || self.escape_guard.escape_count() != acknowledged_escape_count
+        {
             self.escape_guard
                 .acknowledge_and_reset(acknowledged_escape_count)?;
         }

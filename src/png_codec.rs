@@ -47,6 +47,7 @@ pub struct ScreenshotImageRef {
     pub width: u32,
     pub height: u32,
     pub byte_size: u64,
+    #[serde(default)]
     pub png_base64: String,
     #[serde(skip)]
     png_bytes: Vec<u8>,
@@ -68,7 +69,8 @@ impl fmt::Debug for ScreenshotImageRef {
 
 impl ScreenshotImageRef {
     /// Construct a verified [`ScreenshotImageRef`] from raw PNG bytes, validating the PNG
-    /// signature, bounded byte length, and `IHDR` dimensions fail-closed (`CS-34`, `CS-37`).
+    /// signature, bounded byte length, `IHDR`, chunk CRCs, `IDAT`, and terminating `IEND`
+    /// fail-closed (`CS-34`, `CS-37`).
     pub fn from_png_bytes(png_bytes: Vec<u8>) -> Result<Self, DesktopError> {
         if png_bytes.is_empty() {
             return Err(DesktopError::Backend(
@@ -81,7 +83,7 @@ impl ScreenshotImageRef {
                 png_bytes.len()
             )));
         }
-        let (width, height) = sniff_png_dimensions(&png_bytes)?;
+        let (width, height) = validate_png_structure(&png_bytes)?;
         let digest = ContentDigest::sha256_of(&png_bytes);
         let blob_ref = BlobRef::from_sha256_digest(&digest);
         let byte_size = u64::try_from(png_bytes.len()).unwrap_or(u64::MAX);
@@ -141,36 +143,165 @@ impl ScreenshotImageRef {
     }
 }
 
-/// Extract `(width, height)` from a valid PNG `IHDR` header, failing closed on invalid headers
-/// or oversized dimensions (`CS-34`, `CS-37`).
+/// Extract `(width, height)` from a valid PNG `IHDR` header (including `IHDR` length and CRC-32),
+/// failing closed on invalid headers or oversized dimensions (`CS-34`, `CS-37`).
 pub fn sniff_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), DesktopError> {
     if bytes.get(..8) != Some(PNG_SIGNATURE.as_slice()) {
         return Err(DesktopError::Backend(
             "invalid PNG header: missing RFC 2083 PNG signature".to_owned(),
         ));
     }
+    let len_bytes: [u8; 4] = bytes
+        .get(8..12)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| DesktopError::Backend("truncated PNG IHDR length".to_owned()))?;
+    if u32::from_be_bytes(len_bytes) != 13 {
+        return Err(DesktopError::Backend(format!(
+            "invalid PNG IHDR chunk length {}, expected 13",
+            u32::from_be_bytes(len_bytes)
+        )));
+    }
     if bytes.get(12..16) != Some(b"IHDR".as_slice()) {
         return Err(DesktopError::Backend(
             "invalid PNG header: first chunk is not IHDR".to_owned(),
         ));
     }
-    let width_bytes: [u8; 4] = bytes
-        .get(16..20)
+    let ihdr_data = bytes
+        .get(16..29)
+        .ok_or_else(|| DesktopError::Backend("truncated PNG IHDR payload".to_owned()))?;
+    let crc_bytes: [u8; 4] = bytes
+        .get(29..33)
         .and_then(|slice| slice.try_into().ok())
-        .ok_or_else(|| DesktopError::Backend("truncated PNG IHDR width".to_owned()))?;
-    let height_bytes: [u8; 4] = bytes
-        .get(20..24)
-        .and_then(|slice| slice.try_into().ok())
-        .ok_or_else(|| DesktopError::Backend("truncated PNG IHDR height".to_owned()))?;
+        .ok_or_else(|| DesktopError::Backend("truncated PNG IHDR CRC".to_owned()))?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(b"IHDR");
+    hasher.update(ihdr_data);
+    if hasher.finalize() != u32::from_be_bytes(crc_bytes) {
+        return Err(DesktopError::Backend(
+            "PNG IHDR chunk failed CRC-32 verification".to_owned(),
+        ));
+    }
+    let hdr = parse_ihdr(ihdr_data)?;
+    Ok((hdr.width, hdr.height))
+}
 
-    let width = u32::from_be_bytes(width_bytes);
-    let height = u32::from_be_bytes(height_bytes);
-    if width == 0 || height == 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+fn validate_png_structure(png_bytes: &[u8]) -> Result<(u32, u32), DesktopError> {
+    if png_bytes.len() > MAX_SCREENSHOT_PNG_BYTES {
         return Err(DesktopError::Backend(format!(
-            "PNG dimensions {width}x{height} are outside allowed bounds 1..={MAX_PNG_DIMENSION}"
+            "PNG byte size {} exceeds maximum of {MAX_SCREENSHOT_PNG_BYTES}",
+            png_bytes.len()
         )));
     }
-    Ok((width, height))
+    if png_bytes.get(..8) != Some(PNG_SIGNATURE.as_slice()) {
+        return Err(DesktopError::Backend(
+            "invalid PNG header: missing RFC 2083 PNG signature".to_owned(),
+        ));
+    }
+
+    let mut cursor = 8usize;
+    let mut header: Option<PngHeader> = None;
+    let mut saw_idat = false;
+    let mut idat_total = 0usize;
+    let mut saw_iend = false;
+
+    while cursor < png_bytes.len() {
+        let len_bytes: [u8; 4] = png_bytes
+            .get(cursor..cursor.saturating_add(4))
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or_else(|| DesktopError::Backend("truncated PNG chunk length".to_owned()))?;
+        let chunk_len = usize::try_from(u32::from_be_bytes(len_bytes))
+            .map_err(|_| DesktopError::Backend("PNG chunk length overflowed usize".to_owned()))?;
+        let type_start = cursor
+            .checked_add(4)
+            .ok_or_else(|| DesktopError::Backend("PNG chunk cursor overflow".to_owned()))?;
+        let data_start = type_start
+            .checked_add(4)
+            .ok_or_else(|| DesktopError::Backend("PNG chunk cursor overflow".to_owned()))?;
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| DesktopError::Backend("PNG chunk data end overflow".to_owned()))?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| DesktopError::Backend("PNG chunk CRC end overflow".to_owned()))?;
+
+        let chunk_type: [u8; 4] = png_bytes
+            .get(type_start..data_start)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or_else(|| DesktopError::Backend("truncated PNG chunk type".to_owned()))?;
+        let data = png_bytes
+            .get(data_start..data_end)
+            .ok_or_else(|| DesktopError::Backend("truncated PNG chunk payload".to_owned()))?;
+        let crc_bytes: [u8; 4] = png_bytes
+            .get(data_end..crc_end)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or_else(|| DesktopError::Backend("truncated PNG chunk CRC".to_owned()))?;
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&chunk_type);
+        hasher.update(data);
+        if hasher.finalize() != u32::from_be_bytes(crc_bytes) {
+            return Err(DesktopError::Backend(format!(
+                "PNG chunk {:?} failed CRC-32 verification",
+                String::from_utf8_lossy(&chunk_type)
+            )));
+        }
+
+        if cursor == 8 && &chunk_type != b"IHDR" {
+            return Err(DesktopError::Backend(
+                "invalid PNG header: first chunk is not IHDR".to_owned(),
+            ));
+        }
+        match &chunk_type {
+            b"IHDR" => {
+                if header.is_some() {
+                    return Err(DesktopError::Backend("duplicate PNG IHDR chunk".to_owned()));
+                }
+                header = Some(parse_ihdr(data)?);
+            }
+            b"IDAT" => {
+                saw_idat = true;
+                idat_total = idat_total
+                    .checked_add(data.len())
+                    .ok_or_else(|| DesktopError::Backend("PNG IDAT size overflow".to_owned()))?;
+                if idat_total > MAX_SCREENSHOT_PNG_BYTES {
+                    return Err(DesktopError::Backend(
+                        "PNG compressed IDAT stream exceeds max byte cap".to_owned(),
+                    ));
+                }
+            }
+            b"IEND" => {
+                if !data.is_empty() {
+                    return Err(DesktopError::Backend(
+                        "PNG IEND chunk must have zero payload length".to_owned(),
+                    ));
+                }
+                saw_iend = true;
+                cursor = crc_end;
+                break;
+            }
+            _ => {}
+        }
+        cursor = crc_end;
+    }
+
+    let hdr =
+        header.ok_or_else(|| DesktopError::Backend("PNG is missing IHDR chunk".to_owned()))?;
+    if !saw_idat {
+        return Err(DesktopError::Backend(
+            "PNG is missing image data (IDAT) chunk".to_owned(),
+        ));
+    }
+    if !saw_iend {
+        return Err(DesktopError::Backend(
+            "PNG is missing terminating IEND chunk".to_owned(),
+        ));
+    }
+    if cursor != png_bytes.len() {
+        return Err(DesktopError::Backend(
+            "PNG contains unexpected trailing bytes after IEND".to_owned(),
+        ));
+    }
+    Ok((hdr.width, hdr.height))
 }
 
 /// Pure-safe-Rust RFC 2083 PNG decoder converting standard non-interlaced 8-bit PNG images
@@ -239,6 +370,12 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<CapturedFrame, DesktopErro
             )));
         }
 
+        if cursor == 8 && &chunk_type != b"IHDR" {
+            return Err(DesktopError::Backend(
+                "invalid PNG header: first chunk is not IHDR".to_owned(),
+            ));
+        }
+
         match &chunk_type {
             b"IHDR" => {
                 if header.is_some() {
@@ -272,7 +409,13 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<CapturedFrame, DesktopErro
                 idat.extend_from_slice(data);
             }
             b"IEND" => {
+                if !data.is_empty() {
+                    return Err(DesktopError::Backend(
+                        "PNG IEND chunk must have zero payload length".to_owned(),
+                    ));
+                }
                 saw_iend = true;
+                cursor = crc_end;
                 break;
             }
             _ => {}
@@ -286,6 +429,11 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<CapturedFrame, DesktopErro
     if !saw_iend {
         return Err(DesktopError::Backend(
             "PNG is missing terminating IEND chunk".to_owned(),
+        ));
+    }
+    if cursor != png_bytes.len() {
+        return Err(DesktopError::Backend(
+            "PNG contains unexpected trailing bytes after IEND".to_owned(),
         ));
     }
 
@@ -646,46 +794,15 @@ pub fn crop_display_frame_to_region(
     frame: &CapturedFrame,
     region: CaptureRegion,
 ) -> Result<CapturedFrame, DesktopError> {
-    region.validate()?;
+    region.validate_within_display(display)?;
     if !display.scale.is_finite() || display.scale <= 0.0 {
         return Err(DesktopError::InvalidCoordinate {
             message: format!("invalid display scale `{}`", display.scale),
         });
     }
 
-    let disp_left = i64::from(display.x);
-    let disp_top = i64::from(display.y);
-    let disp_right = disp_left + i64::from(display.width);
-    let disp_bottom = disp_top + i64::from(display.height);
-
-    let reg_left = i64::from(region.x);
-    let reg_top = i64::from(region.y);
-    let reg_right = reg_left + i64::from(region.width);
-    let reg_bottom = reg_top + i64::from(region.height);
-
-    if reg_left < disp_left
-        || reg_top < disp_top
-        || reg_right > disp_right
-        || reg_bottom > disp_bottom
-    {
-        return Err(DesktopError::InvalidCoordinate {
-            message: format!(
-                "capture region ({}, {}, {}x{}) is outside display `{}` logical bounds ({}, {}, {}x{})",
-                region.x,
-                region.y,
-                region.width,
-                region.height,
-                display.id,
-                display.x,
-                display.y,
-                display.width,
-                display.height
-            ),
-        });
-    }
-
-    let rel_x = (reg_left - disp_left) as f64;
-    let rel_y = (reg_top - disp_top) as f64;
+    let rel_x = (i64::from(region.x) - i64::from(display.x)) as f64;
+    let rel_y = (i64::from(region.y) - i64::from(display.y)) as f64;
     let scale_x = f64::from(frame.width) / f64::from(display.width.max(1));
     let scale_y = f64::from(frame.height) / f64::from(display.height.max(1));
 

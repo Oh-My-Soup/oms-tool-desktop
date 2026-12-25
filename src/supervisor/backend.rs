@@ -170,7 +170,7 @@ pub trait DesktopBackend: Send + Sync {
     }
 }
 
-fn intersect_window_with_display(
+pub(crate) fn intersect_window_with_display(
     window: &DesktopWindow,
     display: &DesktopDisplay,
 ) -> Result<CaptureRegion, DesktopError> {
