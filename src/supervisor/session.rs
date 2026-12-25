@@ -1,24 +1,29 @@
-//! The supervisor: takeover lease, secure input freeze, observation and input.
+//! The supervisor: takeover lease, physical Escape guard, secure input freeze, observation,
+//! application allowlist management, menu bar inspection, display-awake holds, and input.
 
-use base64::Engine as _;
+use std::{collections::BTreeMap, fmt};
+
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
-    ax_delta::{AxDeltaTracker, VersionedAxDelta},
-    coords::{
-        COORDINATE_SAFE_MAX_CAPTURE_HEIGHT, COORDINATE_SAFE_MAX_CAPTURE_WIDTH, CoordinateTransform,
-        DisplayMappedPoint, downscale_rgba_frame,
+    apps::{
+        AppLaunchAllowlist, AppListFilter, DesktopApp, LaunchAppRequest, LaunchedApp,
+        MenuBarSnapshot,
     },
+    ax_delta::{AxDeltaTracker, VersionedAxDelta},
+    coords::{CoordinateTransform, DisplayMappedPoint},
+    display_awake::{
+        DisplayAwakeConfig, DisplayAwakeHold, DisplayAwakeHoldSummary,
+        MAX_ACTIVE_DISPLAY_AWAKE_HOLDS,
+    },
+    escape_guard::EscapeTakeoverGuard,
     keys::{GestureSpec, KeychordPolicy, ParsedKeychord, parse_and_validate_keychord},
+    png_codec::{DesktopImageBlobRecorder, ScreenshotImageRef},
     supervisor::{
         backend::DesktopBackend,
         expectation::{ExpectCondition, resolve_act_candidate, verify_expect_condition},
     },
-    types::{
-        AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow,
-        DisplaySelector, FeatureCaps, FrontApp,
-    },
+    types::{AxNode, AxRole, DesktopDisplay, DesktopError, DesktopWindow, FeatureCaps, FrontApp},
 };
 
 /// Configuration for [`DesktopSupervisor`].
@@ -26,9 +31,8 @@ use crate::{
 pub struct DesktopSupervisorConfig {
     /// Policy governing destructive keychords such as `Alt+F4` and `Meta+Q`.
     pub keychord_policy: KeychordPolicy,
-    /// Require an explicit `desktop-observe` / `desktop-act` capability grant when `granted_capabilities` is empty.
-    /// Defaults to `false` for ergonomic direct library calls while ALWAYS enforcing non-empty OMS `ToolInvocation` grants
-    /// AND enforcing `require_explicit_act_capability` on RPC/tool invocations!
+    /// Require an explicit `desktop-observe` / `desktop-act` / `desktop-launch-app` capability
+    /// grant when `granted_capabilities` is empty.
     pub require_explicit_rpc_capabilities: bool,
 }
 
@@ -114,7 +118,6 @@ pub struct DesktopActOutcome {
 }
 
 /// Instance-scoped Desktop & Computer-Use Supervisor (`§6.2` zero process-global statics).
-#[derive(Debug)]
 pub struct DesktopSupervisor<B: DesktopBackend> {
     pub(super) backend: B,
     config: DesktopSupervisorConfig,
@@ -123,6 +126,30 @@ pub struct DesktopSupervisor<B: DesktopBackend> {
     owner_epoch: u64,
     user_takeover_active: bool,
     takeover_epoch: Option<u64>,
+    escape_guard: EscapeTakeoverGuard,
+    app_launch_allowlist: AppLaunchAllowlist,
+    image_blob_recorder: Option<DesktopImageBlobRecorder>,
+    active_display_holds: BTreeMap<String, DisplayAwakeHold>,
+}
+
+impl<B: DesktopBackend + fmt::Debug> fmt::Debug for DesktopSupervisor<B> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DesktopSupervisor")
+            .field("backend", &self.backend)
+            .field("config", &self.config)
+            .field("owner_epoch", &self.owner_epoch)
+            .field("user_takeover_active", &self.user_takeover_active)
+            .field("takeover_epoch", &self.takeover_epoch)
+            .field("escape_guard", &self.escape_guard)
+            .field("app_launch_allowlist", &self.app_launch_allowlist)
+            .field(
+                "has_image_blob_recorder",
+                &self.image_blob_recorder.is_some(),
+            )
+            .field("active_display_holds", &self.active_display_holds.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<B: DesktopBackend> DesktopSupervisor<B> {
@@ -141,7 +168,60 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             owner_epoch: 1,
             user_takeover_active: false,
             takeover_epoch: None,
+            escape_guard: EscapeTakeoverGuard::new(),
+            app_launch_allowlist: AppLaunchAllowlist::new(),
+            image_blob_recorder: None,
+            active_display_holds: BTreeMap::new(),
         }
+    }
+
+    /// Attach a shared [`EscapeTakeoverGuard`] (builder style).
+    pub fn with_escape_guard(mut self, guard: EscapeTakeoverGuard) -> Self {
+        self.escape_guard = guard;
+        self
+    }
+
+    /// Replace the active [`EscapeTakeoverGuard`].
+    pub fn set_escape_guard(&mut self, guard: EscapeTakeoverGuard) {
+        self.escape_guard = guard;
+    }
+
+    /// Borrow the active [`EscapeTakeoverGuard`].
+    pub fn escape_guard(&self) -> &EscapeTakeoverGuard {
+        &self.escape_guard
+    }
+
+    /// Configure the explicit `R13` [`AppLaunchAllowlist`] (builder style).
+    pub fn with_app_launch_allowlist(mut self, allowlist: AppLaunchAllowlist) -> Self {
+        self.app_launch_allowlist = allowlist;
+        self
+    }
+
+    /// Replace the explicit `R13` [`AppLaunchAllowlist`].
+    pub fn set_app_launch_allowlist(&mut self, allowlist: AppLaunchAllowlist) {
+        self.app_launch_allowlist = allowlist;
+    }
+
+    /// Add one application ID/name to the explicit `R13` app launch allowlist.
+    pub fn allow_app_launch(&mut self, app: &str) -> Result<(), DesktopError> {
+        self.app_launch_allowlist.allow(app)
+    }
+
+    /// Borrow the explicit `R13` [`AppLaunchAllowlist`].
+    pub fn app_launch_allowlist(&self) -> &AppLaunchAllowlist {
+        &self.app_launch_allowlist
+    }
+
+    /// Attach a multimodal [`DesktopImageBlobRecorder`] callback invoked whenever an unredacted
+    /// screenshot emits a [`oms_contracts::ContentBlock::ImageRef`].
+    pub fn with_image_blob_recorder(mut self, recorder: DesktopImageBlobRecorder) -> Self {
+        self.image_blob_recorder = Some(recorder);
+        self
+    }
+
+    /// Set or clear the multimodal [`DesktopImageBlobRecorder`].
+    pub fn set_image_blob_recorder(&mut self, recorder: Option<DesktopImageBlobRecorder>) {
+        self.image_blob_recorder = recorder;
     }
 
     pub fn backend(&self) -> &B {
@@ -161,20 +241,43 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         self.owner_epoch
     }
 
-    /// True while physical user takeover is active, fencing out all mutating agent actions.
+    /// True while physical user takeover OR physical Escape takeover is active, fencing out all
+    /// mutating agent actions.
     pub fn is_user_takeover_active(&self) -> bool {
-        self.user_takeover_active
+        self.escape_guard.poll_monitor();
+        self.user_takeover_active || self.escape_guard.is_triggered()
     }
 
-    /// Latest coordinate-safe transform established by `capture_frame` / `observe`.
+    /// Latest coordinate-safe transform established by `capture_frame` / `observe` /
+    /// `capture_region` / `capture_window`.
     pub fn last_transform(&self) -> Option<CoordinateTransform> {
         self.last_transform
+    }
+
+    pub(super) fn set_last_transform(&mut self, transform: CoordinateTransform) {
+        self.last_transform = Some(transform);
+    }
+
+    pub(super) fn record_image_ref_blob(
+        &self,
+        image_ref: &ScreenshotImageRef,
+    ) -> Result<(), DesktopError> {
+        let Some(ref recorder) = self.image_blob_recorder else {
+            return Ok(());
+        };
+        let bytes = image_ref.cached_png_bytes();
+        if bytes.is_empty() {
+            let decoded = image_ref.to_png_bytes()?;
+            recorder(&image_ref.blob_ref, &image_ref.media_type, &decoded)
+        } else {
+            recorder(&image_ref.blob_ref, &image_ref.media_type, bytes)
+        }
     }
 
     /// Trigger immediate user takeover!
     ///
     /// Any in-flight or subsequent mutating agent call (`act`, `gesture`, `keys`, `type_text`,
-    /// `paste`, or mutating `call` chain) immediately aborts fail-closed with
+    /// `paste`, `launch_app`, or mutating `call` chain) immediately aborts fail-closed with
     /// [`DesktopError::UserTakeoverActive`] until explicitly released via [`Self::release_user_takeover`]
     /// with a strictly newer `new_owner_epoch`!
     pub fn trigger_user_takeover(&mut self) -> u64 {
@@ -186,11 +289,27 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     /// Release user takeover by advancing to a strictly higher `new_owner_epoch > self.owner_epoch`.
     /// Stale turns carrying the old `owner_epoch` remain permanently fenced out!
     pub fn release_user_takeover(&mut self, new_owner_epoch: u64) -> Result<u64, DesktopError> {
+        let acknowledged = self.escape_guard.escape_count();
+        self.release_escape_takeover(new_owner_epoch, acknowledged)
+    }
+
+    /// Release user/Escape takeover requiring both a strictly newer `new_owner_epoch` AND an
+    /// explicit `acknowledged_escape_count` matching [`EscapeTakeoverGuard::escape_count`] so a
+    /// concurrent physical Escape press can never be silently cleared.
+    pub fn release_escape_takeover(
+        &mut self,
+        new_owner_epoch: u64,
+        acknowledged_escape_count: u64,
+    ) -> Result<u64, DesktopError> {
         if new_owner_epoch <= self.owner_epoch {
             return Err(DesktopError::StaleOwnerLease {
                 expected_epoch: self.owner_epoch.saturating_add(1),
                 actual_epoch: new_owner_epoch,
             });
+        }
+        if self.escape_guard.is_triggered() {
+            self.escape_guard
+                .acknowledge_and_reset(acknowledged_escape_count)?;
         }
         self.owner_epoch = new_owner_epoch;
         self.user_takeover_active = false;
@@ -198,12 +317,14 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         Ok(self.owner_epoch)
     }
 
-    /// Verify turn-owner lease & user-takeover fence prior to any desktop mutation.
+    /// Verify turn-owner lease, physical Escape guard, and user-takeover fence prior to any
+    /// desktop mutation.
     pub(super) fn check_mutation_lease(
         &self,
         caller_epoch: Option<u64>,
     ) -> Result<(), DesktopError> {
         let req_epoch = caller_epoch.unwrap_or(self.owner_epoch);
+        self.escape_guard.check(self.owner_epoch, req_epoch)?;
         if self.user_takeover_active {
             return Err(DesktopError::UserTakeoverActive {
                 takeover_epoch: self.takeover_epoch.unwrap_or(self.owner_epoch),
@@ -276,10 +397,11 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         None
     }
 
-    /// Detect whether a full-display screenshot must be blocked or redacted because OS secure input
-    /// is active, any listed window contains a `PasswordText` / `is_secure` `AxNode` (focused or
-    /// visible), or the backend cannot inspect the window list or any window's accessibility tree.
-    fn detect_capture_secure_reason(&self) -> Option<String> {
+    /// Detect whether a full-display, region, or window screenshot must be blocked or redacted
+    /// because OS secure input is active, any listed window contains a `PasswordText` / `is_secure`
+    /// `AxNode` (focused or visible), or the backend cannot inspect the window list or any window's
+    /// accessibility tree.
+    pub(super) fn detect_capture_secure_reason(&self) -> Option<String> {
         if let Some(reason) = self.backend_secure_input_reason() {
             return Some(reason);
         }
@@ -325,7 +447,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         Ok(())
     }
 
-    fn check_capture_secure_freeze(&self, operation: &str) -> Result<(), DesktopError> {
+    pub(super) fn check_capture_secure_freeze(&self, operation: &str) -> Result<(), DesktopError> {
         if let Some(reason) = self.detect_capture_secure_reason() {
             return Err(DesktopError::SecureInputBlocked {
                 operation: operation.to_owned(),
@@ -379,6 +501,98 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         self.backend.ax_tree(window_id)
     }
 
+    /// List installed or currently running desktop applications (`SchedulingClass::Read`).
+    pub fn list_apps(
+        &self,
+        filter: Option<&AppListFilter>,
+    ) -> Result<Vec<DesktopApp>, DesktopError> {
+        let apps = self.backend.list_apps()?;
+        Ok(match filter {
+            Some(active_filter) => active_filter.apply(apps),
+            None => AppListFilter::default().apply(apps),
+        })
+    }
+
+    /// Launch an explicitly allowlisted desktop application (`R13`).
+    ///
+    /// Fails closed on active Escape/user takeover, stale owner epoch, invalid app/args, or an
+    /// application not present in [`Self::app_launch_allowlist`].
+    pub fn launch_app(
+        &mut self,
+        request: &LaunchAppRequest,
+        caller_epoch: Option<u64>,
+    ) -> Result<LaunchedApp, DesktopError> {
+        self.check_mutation_lease(caller_epoch)?;
+        request.validate()?;
+        self.app_launch_allowlist.check_allowed(&request.app)?;
+        self.backend.launch_app(request)
+    }
+
+    /// Inspect the OS or window menu bar hierarchy (`SchedulingClass::Read`).
+    pub fn inspect_menu_bar(
+        &self,
+        window_id: Option<&str>,
+    ) -> Result<MenuBarSnapshot, DesktopError> {
+        self.backend.inspect_menu_bar(window_id)
+    }
+
+    /// Acquire a standalone RAII [`DisplayAwakeHold`] auto-released on `Drop`.
+    pub fn acquire_display_awake_hold(
+        &self,
+        config: &DisplayAwakeConfig,
+    ) -> Result<DisplayAwakeHold, DesktopError> {
+        config.validate()?;
+        self.backend.acquire_display_awake_hold(config)
+    }
+
+    /// Acquire a [`DisplayAwakeHold`] owned by this supervisor instance (auto-dropped when the
+    /// supervisor drops or explicitly released via [`Self::release_display_awake_hold`]).
+    pub fn hold_display_awake_scoped(
+        &mut self,
+        config: &DisplayAwakeConfig,
+        caller_epoch: Option<u64>,
+    ) -> Result<DisplayAwakeHoldSummary, DesktopError> {
+        self.check_mutation_lease(caller_epoch)?;
+        config.validate()?;
+        self.active_display_holds.retain(|_, hold| hold.is_active());
+        if self.active_display_holds.len() >= MAX_ACTIVE_DISPLAY_AWAKE_HOLDS {
+            return Err(DesktopError::CapabilityDenied {
+                operation: "hold_display_awake".to_owned(),
+                reason: format!(
+                    "reached maximum concurrent display-awake hold limit ({MAX_ACTIVE_DISPLAY_AWAKE_HOLDS})"
+                ),
+            });
+        }
+        let hold = self.backend.acquire_display_awake_hold(config)?;
+        let summary = hold.summary();
+        self.active_display_holds
+            .insert(summary.hold_id.clone(), hold);
+        Ok(summary)
+    }
+
+    /// Explicitly release (and drop) a supervisor-owned [`DisplayAwakeHold`] by `hold_id`.
+    pub fn release_display_awake_hold(
+        &mut self,
+        hold_id: &str,
+        caller_epoch: Option<u64>,
+    ) -> Result<bool, DesktopError> {
+        self.check_mutation_lease(caller_epoch)?;
+        let Some(hold) = self.active_display_holds.remove(hold_id) else {
+            return Ok(false);
+        };
+        hold.release()?;
+        Ok(true)
+    }
+
+    /// Return summaries of all currently active supervisor-owned display-awake holds.
+    pub fn active_display_awake_holds(&self) -> Vec<DisplayAwakeHoldSummary> {
+        self.active_display_holds
+            .values()
+            .filter(|hold| hold.is_active())
+            .map(DisplayAwakeHold::summary)
+            .collect()
+    }
+
     /// Compute and record a versioned incremental AX delta for `window_id`.
     pub fn observe_ax_delta(
         &mut self,
@@ -387,115 +601,6 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     ) -> Result<VersionedAxDelta, DesktopError> {
         let roots = self.backend.ax_tree(window_id)?;
         self.ax_deltas.observe_window(window_id, baseline, roots)
-    }
-
-    /// Capture an unredacted coordinate-safe (`<= 1280x896`) screenshot.
-    ///
-    /// **Mandatory Security Invariant**: Fails closed with [`DesktopError::SecureInputBlocked`]
-    /// whenever `backend.secure_input_active()` is true OR any listed window contains a
-    /// `PasswordText` / `is_secure` `AxNode`, or when the backend cannot tell!
-    pub fn capture_frame(
-        &mut self,
-        display_id: Option<&str>,
-    ) -> Result<DesktopScreenshot, DesktopError> {
-        self.check_capture_secure_freeze("capture_frame")?;
-        let captured = self.backend.capture_raw_frame(display_id)?;
-        // A password prompt can open while the frame is taken, and then it can be in the picture.
-        self.check_capture_secure_freeze("capture_frame")?;
-        self.encode_screenshot(captured, false)
-    }
-
-    /// Capture an unredacted screenshot for the display hosting `window_id`, validating that
-    /// `window_id` exists and failing closed if any window has an active password prompt or
-    /// display resolution fails.
-    pub(super) fn capture_window_frame(
-        &mut self,
-        window_id: &str,
-    ) -> Result<DesktopScreenshot, DesktopError> {
-        self.check_capture_secure_freeze("capture_frame")?;
-        let windows = self.backend.list_windows()?;
-        let window = windows
-            .into_iter()
-            .find(|win| win.id == window_id)
-            .ok_or_else(|| DesktopError::WindowNotFound {
-                window_id: window_id.to_owned(),
-            })?;
-        let displays = self.backend.displays()?;
-        let display = DisplaySelector::Active
-            .select(displays, Some(&window))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| DesktopError::InvalidCoordinate {
-                message: "no active display matched selector `Active`".to_owned(),
-            })?;
-        self.capture_frame(Some(&display.id))
-    }
-
-    /// Capture a coordinate-safe (`<= 1280x896`) screenshot that automatically scrubs/blacks out
-    /// the entire pixel buffer (`redacted = true`) if secure input or any window's `PasswordText` /
-    /// `is_secure` prompt is active, or when the backend cannot tell.
-    pub fn capture_frame_redacted(
-        &mut self,
-        display_id: Option<&str>,
-    ) -> Result<DesktopScreenshot, DesktopError> {
-        self.capture_frame_redacted_with_hint(display_id, false)
-    }
-
-    fn capture_frame_redacted_with_hint(
-        &mut self,
-        display_id: Option<&str>,
-        already_secure: bool,
-    ) -> Result<DesktopScreenshot, DesktopError> {
-        let was_secure = already_secure || self.detect_capture_secure_reason().is_some();
-        let captured = self.backend.capture_raw_frame(display_id)?;
-        let redact = was_secure || self.detect_capture_secure_reason().is_some();
-        self.encode_screenshot(captured, redact)
-    }
-
-    /// Scale a captured frame for the model. From now on, pointer coordinates refer to it.
-    fn encode_screenshot(
-        &mut self,
-        (display, raw_frame): (DesktopDisplay, CapturedFrame),
-        redact_pixels: bool,
-    ) -> Result<DesktopScreenshot, DesktopError> {
-        let transform = CoordinateTransform::for_display_coordinate_safe(&display)?;
-
-        let scaled_frame = if redact_pixels {
-            let mut scrubbed = CapturedFrame::solid(
-                transform.model_width,
-                transform.model_height,
-                [0, 0, 0, 255],
-            )?;
-            scrubbed.redacted = true;
-            scrubbed
-        } else {
-            downscale_rgba_frame(&raw_frame, &transform)?
-        };
-
-        let png_bytes = scaled_frame.encode_png()?;
-        let mut hasher = Sha256::new();
-        hasher.update(&png_bytes);
-        let sha256_hex = hex_encode(&hasher.finalize());
-        let png_base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-
-        self.last_transform = Some(transform);
-
-        Ok(DesktopScreenshot {
-            display_id: display.id,
-            native_width: transform.native_pixel_width,
-            native_height: transform.native_pixel_height,
-            model_width: transform.model_width,
-            model_height: transform.model_height,
-            dpi_scale: transform.dpi_scale,
-            coordinate_safe: transform.model_width <= COORDINATE_SAFE_MAX_CAPTURE_WIDTH
-                && transform.model_height <= COORDINATE_SAFE_MAX_CAPTURE_HEIGHT,
-            redacted: scaled_frame.redacted,
-            media_type: "image/png".to_owned(),
-            png_byte_size: png_bytes.len(),
-            sha256_hex,
-            png_base64,
-            transform,
-        })
     }
 
     /// Perform a full read-only desktop observation (`windows`, `front_app`, coordinate-safe
@@ -562,7 +667,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
 
         Ok(DesktopObservationReport {
             owner_epoch: self.owner_epoch,
-            user_takeover_active: self.user_takeover_active,
+            user_takeover_active: self.is_user_takeover_active(),
             secure_input_frozen: secure_frozen || screenshot.redacted,
             front_app,
             windows,
@@ -639,7 +744,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
 
     /// Validate and dispatch a keychord (`Ctrl+Shift+P`, `Return`, guarding `Alt+F4`).
     ///
-    /// Fails closed on active user takeover (`UserTakeoverActive`) OR secure input / focused
+    /// Fails closed on active Escape/user takeover (`UserTakeoverActive`) OR secure input / focused
     /// `PasswordText` node (`SecureInputBlocked`)!
     pub fn keys(
         &mut self,
@@ -777,18 +882,4 @@ fn format_secure_node_reason(sec_node: &AxNode, window_id: &str) -> String {
         sec_node.role.as_str(),
         sec_node.is_secure,
     )
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a nibble is at most 15 and HEX has 16 entries"
-)]
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }

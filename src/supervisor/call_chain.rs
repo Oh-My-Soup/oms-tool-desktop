@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::{
+    apps::LaunchAppRequest,
     keys::{CallChainStep, GestureSpec, Modifiers, MouseButton, is_read_only_call_chain},
     supervisor::{
         backend::DesktopBackend,
@@ -35,6 +36,18 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                     serde_json::to_value(self.feature_caps()?).map_err(map_serde_err)
                 }
                 "displays" => serde_json::to_value(self.displays()?).map_err(map_serde_err),
+                "apps.list" => serde_json::to_value(self.list_apps(None)?).map_err(map_serde_err),
+                "apps.open" => {
+                    let app = extract_str_arg(&root.args, 0, "app")?.to_owned();
+                    let launched = self.launch_app(
+                        &LaunchAppRequest {
+                            app,
+                            args: Vec::new(),
+                        },
+                        caller_epoch,
+                    )?;
+                    serde_json::to_value(launched).map_err(map_serde_err)
+                }
                 "windows" | "list_windows" => {
                     serde_json::to_value(self.list_windows()?).map_err(map_serde_err)
                 }
@@ -105,6 +118,8 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
                         let delta = self.observe_ax_delta(win_id, baseline)?;
                         serde_json::to_value(delta).map_err(map_serde_err)
                     }
+                    "menu.items" => serde_json::to_value(self.inspect_menu_bar(Some(win_id))?)
+                        .map_err(map_serde_err),
                     "screenshot" => serde_json::to_value(self.capture_window_frame(win_id)?)
                         .map_err(map_serde_err),
                     "click" => {

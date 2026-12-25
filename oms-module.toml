@@ -17,5 +17,5 @@ negotiated_features = ["streaming_progress"]
 
 [[interfaces.capabilities]]
 cap = "process_spawn"
-allowed_program_handles = ["desktop-observe", "desktop-act"]
+allowed_program_handles = ["desktop-act", "desktop-launch-app", "desktop-observe"]
 allow_network = false
