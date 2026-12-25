@@ -1,5 +1,5 @@
 //! Integration & security tests for `oms-tool-desktop`
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2 Ambient Authority Audit, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2 Ambient Authority Audit).
 
 #![forbid(unsafe_code)]
 

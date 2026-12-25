@@ -18,9 +18,9 @@ use crate::{
 /// Pure-Rust N-API-free backend interface implemented by OS backends and
 /// [`crate::VirtualLinuxDesktopBackend`].
 ///
-/// Wave 2A methods (`capture_region_raw`, `capture_window_raw`, `list_apps`, `launch_app`,
-/// `inspect_menu_bar`, `acquire_display_awake_hold`) carry backwards-compatible default
-/// implementations so existing Wave 1 [`DesktopBackend`] implementors continue compiling unchanged.
+/// Optional capability methods (`capture_region_raw`, `capture_window_raw`, `list_apps`,
+/// `launch_app`, `inspect_menu_bar`, `acquire_display_awake_hold`) provide default
+/// implementations so minimal [`DesktopBackend`] implementors continue compiling unchanged.
 pub trait DesktopBackend: Send + Sync {
     fn displays(&self) -> Result<Vec<DesktopDisplay>, DesktopError>;
     fn list_windows(&self) -> Result<Vec<DesktopWindow>, DesktopError>;

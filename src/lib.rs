@@ -1,5 +1,5 @@
 //! `oms-tool-desktop` — Pure-Rust N-API-free, instance-scoped Desktop & Computer-Use store pack
-//! for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2 Ambient Authority Audit, §7 Phase 3).
+//! for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2 Ambient Authority Audit).
 //!
 //! # Security & Architectural Guarantees
 //! - `#![forbid(unsafe_code)]` & **Zero Ambient Singletons**: `DesktopSupervisor<B: DesktopBackend>`

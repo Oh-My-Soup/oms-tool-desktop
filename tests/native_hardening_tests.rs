@@ -642,6 +642,488 @@ fn linux_atspi_multi_window_mismatch_and_ambiguous_titles_fail_closed_without_si
 }
 
 #[test]
+fn linux_atspi_cross_app_and_empty_app_duplicate_titles_fail_closed_when_unexposed() {
+    let full_png = solid_png(1280, 720, [20, 30, 40, 255]);
+
+    // 1. Two distinct apps share title `"Settings"` in WM, but AT-SPI2 only exposes benign
+    // `app-one`'s window. Querying the unexposed `app-two` window must fail closed instead of
+    // falling back via `exact_title_only` to `app-one`, blocking unredacted capture too.
+    let cross_app_missing_png = full_png.clone();
+    let cross_app_missing_runner = MockCommandRunner::new()
+        .with_env("WAYLAND_DISPLAY", "wayland-0")
+        .with_tool("grim", "/usr/bin/grim")
+        .with_tool("ydotool", "/usr/bin/ydotool")
+        .with_tool("busctl", "/usr/bin/busctl")
+        .with_tool("wlr-randr", "/usr/bin/wlr-randr")
+        .with_tool("swaymsg", "/usr/bin/swaymsg")
+        .with_handler(move |spec: &CommandSpec| match spec.program.as_str() {
+            "wlr-randr" => Ok(CommandOutput::ok_text(
+                "eDP-1 \"Display\"\n  1280x720 px, 60.0 Hz (current)\n  Position: 0,0\n  Scale: 1.0\n",
+            )),
+            "grim" => Ok(CommandOutput::ok_bytes(cross_app_missing_png.clone())),
+            "swaymsg" => Ok(CommandOutput::ok_text(
+                json!({
+                    "id": 1,
+                    "nodes": [
+                        {
+                            "id": 101, "name": "Settings", "app_id": "org.oms.Benign", "pid": 401,
+                            "focused": true, "rect": { "x": 0, "y": 0, "width": 600, "height": 400 }
+                        },
+                        {
+                            "id": 102, "name": "Settings", "app_id": "org.oms.Vault", "pid": 402,
+                            "focused": false, "rect": { "x": 100, "y": 100, "width": 500, "height": 300 }
+                        }
+                    ]
+                })
+                .to_string(),
+            )),
+            "busctl" => {
+                let joined = spec.args.join(" ");
+                if joined.contains("GetAddress") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "s", "data": ["unix:path=/run/user/1000/at-spi/bus"]})
+                            .to_string(),
+                    ))
+                } else if joined.contains("org.a11y.atspi.Registry") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "a(so)", "data": [[
+                            [":1.92", "/org/a11y/atspi/accessible/app_benign"]
+                        ]]})
+                        .to_string(),
+                    ))
+                } else if joined.contains("/org/a11y/atspi/accessible/app_benign ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.92", "/org/a11y/atspi/accessible/win_benign"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else {
+                        // Even when AT-SPI2 app name differs from WM app_id, same_title_count > 1
+                        // still forbids exact_title_only fallback.
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "BenignSettings"}]})
+                                .to_string(),
+                        ))
+                    }
+                } else if joined.contains("/org/a11y/atspi/accessible/win_benign ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[]]}).to_string(),
+                        ))
+                    } else if joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["frame"]}).to_string(),
+                        ))
+                    } else if joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "Settings"}]})
+                                .to_string(),
+                        ))
+                    } else if joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[]]}).to_string(),
+                        ))
+                    }
+                } else {
+                    Ok(CommandOutput::err(1, "unexpected call"))
+                }
+            }
+            _ => Ok(CommandOutput::ok_text("")),
+        });
+
+    let cross_missing_backend =
+        LinuxNativeDesktopBackend::detect_with_runner(cross_app_missing_runner).expect("detect");
+    assert!(matches!(
+        cross_missing_backend.ax_tree("102"),
+        Err(DesktopError::WindowNotFound { .. })
+    ));
+    assert!(cross_missing_backend.inspect_menu_bar(Some("102")).is_err());
+    let mut cross_missing_sup = DesktopSupervisor::new(cross_missing_backend);
+    assert!(matches!(
+        cross_missing_sup.capture_frame(None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+
+    // 2. Two windows with empty `app` share title `"Dialog"` in WM while AT-SPI2 exposes one
+    // benign `"Dialog"`: both windows must fail closed as ambiguous and freeze capture.
+    let empty_app_dup_png = full_png.clone();
+    let empty_app_dup_runner = MockCommandRunner::new()
+        .with_env("WAYLAND_DISPLAY", "wayland-0")
+        .with_tool("grim", "/usr/bin/grim")
+        .with_tool("ydotool", "/usr/bin/ydotool")
+        .with_tool("busctl", "/usr/bin/busctl")
+        .with_tool("wlr-randr", "/usr/bin/wlr-randr")
+        .with_tool("swaymsg", "/usr/bin/swaymsg")
+        .with_handler(move |spec: &CommandSpec| match spec.program.as_str() {
+            "wlr-randr" => Ok(CommandOutput::ok_text(
+                "eDP-1 \"Display\"\n  1280x720 px, 60.0 Hz (current)\n  Position: 0,0\n  Scale: 1.0\n",
+            )),
+            "grim" => Ok(CommandOutput::ok_bytes(empty_app_dup_png.clone())),
+            "swaymsg" => Ok(CommandOutput::ok_text(
+                json!({
+                    "id": 1,
+                    "nodes": [
+                        {
+                            "id": 201, "name": "Dialog", "app_id": "", "pid": 501,
+                            "focused": true, "rect": { "x": 0, "y": 0, "width": 500, "height": 300 }
+                        },
+                        {
+                            "id": 202, "name": "Dialog", "app_id": "", "pid": 502,
+                            "focused": false, "rect": { "x": 80, "y": 80, "width": 500, "height": 300 }
+                        }
+                    ]
+                })
+                .to_string(),
+            )),
+            "busctl" => Ok(CommandOutput::ok_text(
+                json!({"type": "s", "data": ["unix:path=/run/user/1000/at-spi/bus"]}).to_string(),
+            )),
+            _ => Ok(CommandOutput::ok_text("")),
+        });
+
+    let empty_dup_backend =
+        LinuxNativeDesktopBackend::detect_with_runner(empty_app_dup_runner).expect("detect");
+    let empty_dup_err = empty_dup_backend
+        .ax_tree("202")
+        .expect_err("duplicate empty-app titles must fail closed as ambiguous");
+    assert!(
+        empty_dup_err.to_string().contains("ambiguous"),
+        "got: {empty_dup_err}"
+    );
+    let mut empty_dup_sup = DesktopSupervisor::new(empty_dup_backend);
+    assert!(matches!(
+        empty_dup_sup.capture_frame(None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+
+    // 3. One empty-app window and one named-app window share title `"Sign In"` while AT-SPI2 only
+    // exposes the named benign app's `"Sign In"`: empty-app window fails closed and freezes capture.
+    let mixed_empty_png = full_png.clone();
+    let mixed_empty_runner = MockCommandRunner::new()
+        .with_env("WAYLAND_DISPLAY", "wayland-0")
+        .with_tool("grim", "/usr/bin/grim")
+        .with_tool("ydotool", "/usr/bin/ydotool")
+        .with_tool("busctl", "/usr/bin/busctl")
+        .with_tool("wlr-randr", "/usr/bin/wlr-randr")
+        .with_tool("swaymsg", "/usr/bin/swaymsg")
+        .with_handler(move |spec: &CommandSpec| match spec.program.as_str() {
+            "wlr-randr" => Ok(CommandOutput::ok_text(
+                "eDP-1 \"Display\"\n  1280x720 px, 60.0 Hz (current)\n  Position: 0,0\n  Scale: 1.0\n",
+            )),
+            "grim" => Ok(CommandOutput::ok_bytes(mixed_empty_png.clone())),
+            "swaymsg" => Ok(CommandOutput::ok_text(
+                json!({
+                    "id": 1,
+                    "nodes": [
+                        {
+                            "id": 301, "name": "Sign In", "app_id": "org.oms.Benign", "pid": 601,
+                            "focused": true, "rect": { "x": 0, "y": 0, "width": 500, "height": 300 }
+                        },
+                        {
+                            "id": 302, "name": "Sign In", "app_id": "", "pid": 602,
+                            "focused": false, "rect": { "x": 60, "y": 60, "width": 500, "height": 300 }
+                        }
+                    ]
+                })
+                .to_string(),
+            )),
+            "busctl" => {
+                let joined = spec.args.join(" ");
+                if joined.contains("GetAddress") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "s", "data": ["unix:path=/run/user/1000/at-spi/bus"]})
+                            .to_string(),
+                    ))
+                } else if joined.contains("org.a11y.atspi.Registry") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "a(so)", "data": [[
+                            [":1.93", "/org/a11y/atspi/accessible/app_benign"]
+                        ]]})
+                        .to_string(),
+                    ))
+                } else if joined.contains("/org/a11y/atspi/accessible/app_benign ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.93", "/org/a11y/atspi/accessible/win_benign"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "org.oms.Benign"}]})
+                                .to_string(),
+                        ))
+                    }
+                } else if joined.contains("/org/a11y/atspi/accessible/win_benign ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[]]}).to_string(),
+                        ))
+                    } else if joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["frame"]}).to_string(),
+                        ))
+                    } else if joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "Sign In"}]})
+                                .to_string(),
+                        ))
+                    } else if joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[]]}).to_string(),
+                        ))
+                    }
+                } else {
+                    Ok(CommandOutput::err(1, "unexpected call"))
+                }
+            }
+            _ => Ok(CommandOutput::ok_text("")),
+        });
+
+    let mixed_empty_backend =
+        LinuxNativeDesktopBackend::detect_with_runner(mixed_empty_runner).expect("detect");
+    let mixed_err = mixed_empty_backend
+        .ax_tree("302")
+        .expect_err("empty-app window colliding with another window's title must fail closed");
+    assert!(
+        mixed_err.to_string().contains("ambiguous"),
+        "got: {mixed_err}"
+    );
+    let mut mixed_sup = DesktopSupervisor::new(mixed_empty_backend);
+    assert!(matches!(
+        mixed_sup.capture_frame(None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+
+    // 4. Even when `same_title_count == 1`, title-only fallback must not match an AT-SPI2 window
+    // whose `app_name` belongs to a different listed WM application.
+    let diff_app_png = full_png;
+    let diff_app_runner = MockCommandRunner::new()
+        .with_env("WAYLAND_DISPLAY", "wayland-0")
+        .with_tool("grim", "/usr/bin/grim")
+        .with_tool("ydotool", "/usr/bin/ydotool")
+        .with_tool("busctl", "/usr/bin/busctl")
+        .with_tool("wlr-randr", "/usr/bin/wlr-randr")
+        .with_tool("swaymsg", "/usr/bin/swaymsg")
+        .with_handler(move |spec: &CommandSpec| match spec.program.as_str() {
+            "wlr-randr" => Ok(CommandOutput::ok_text(
+                "eDP-1 \"Display\"\n  1280x720 px, 60.0 Hz (current)\n  Position: 0,0\n  Scale: 1.0\n",
+            )),
+            "grim" => Ok(CommandOutput::ok_bytes(diff_app_png.clone())),
+            "swaymsg" => Ok(CommandOutput::ok_text(
+                json!({
+                    "id": 1,
+                    "nodes": [
+                        {
+                            "id": 401, "name": "Dashboard", "app_id": "org.oms.Benign", "pid": 701,
+                            "focused": true, "rect": { "x": 0, "y": 0, "width": 600, "height": 400 }
+                        },
+                        {
+                            "id": 402, "name": "Unlock", "app_id": "org.oms.Vault", "pid": 702,
+                            "focused": false, "rect": { "x": 120, "y": 120, "width": 400, "height": 220 }
+                        }
+                    ]
+                })
+                .to_string(),
+            )),
+            "busctl" => {
+                let joined = spec.args.join(" ");
+                if joined.contains("GetAddress") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "s", "data": ["unix:path=/run/user/1000/at-spi/bus"]})
+                            .to_string(),
+                    ))
+                } else if joined.contains("org.a11y.atspi.Registry") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "a(so)", "data": [[
+                            [":1.94", "/org/a11y/atspi/accessible/app_benign"]
+                        ]]})
+                        .to_string(),
+                    ))
+                } else if joined.contains("/org/a11y/atspi/accessible/app_benign ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.94", "/org/a11y/atspi/accessible/win_benign_unlock"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "org.oms.Benign"}]})
+                                .to_string(),
+                        ))
+                    }
+                } else if joined.contains("/org/a11y/atspi/accessible/win_benign_unlock ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[]]}).to_string(),
+                        ))
+                    } else if joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["frame"]}).to_string(),
+                        ))
+                    } else if joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "Unlock"}]})
+                                .to_string(),
+                        ))
+                    } else if joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[]]}).to_string(),
+                        ))
+                    }
+                } else {
+                    Ok(CommandOutput::err(1, "unexpected call"))
+                }
+            }
+            _ => Ok(CommandOutput::ok_text("")),
+        });
+
+    let diff_app_backend =
+        LinuxNativeDesktopBackend::detect_with_runner(diff_app_runner).expect("detect");
+    assert!(matches!(
+        diff_app_backend.ax_tree("402"),
+        Err(DesktopError::WindowNotFound { .. })
+    ));
+    let mut diff_app_sup = DesktopSupervisor::new(diff_app_backend);
+    assert!(matches!(
+        diff_app_sup.capture_frame(None),
+        Err(DesktopError::SecureInputBlocked { .. })
+    ));
+
+    // 5. When both distinct WM apps sharing `"Settings"` ARE exposed in AT-SPI2 under matching app
+    // names, `exact_app_and_title` still resolves each window unambiguously.
+    let both_exposed_runner = MockCommandRunner::new()
+        .with_env("WAYLAND_DISPLAY", "wayland-0")
+        .with_tool("grim", "/usr/bin/grim")
+        .with_tool("ydotool", "/usr/bin/ydotool")
+        .with_tool("busctl", "/usr/bin/busctl")
+        .with_tool("swaymsg", "/usr/bin/swaymsg")
+        .with_handler(|spec: &CommandSpec| match spec.program.as_str() {
+            "swaymsg" => Ok(CommandOutput::ok_text(
+                json!({
+                    "id": 1,
+                    "nodes": [
+                        {
+                            "id": 501, "name": "Settings", "app_id": "org.oms.Benign", "pid": 801,
+                            "focused": true, "rect": { "x": 0, "y": 0, "width": 600, "height": 400 }
+                        },
+                        {
+                            "id": 502, "name": "Settings", "app_id": "org.oms.Vault", "pid": 802,
+                            "focused": false, "rect": { "x": 100, "y": 100, "width": 600, "height": 400 }
+                        }
+                    ]
+                })
+                .to_string(),
+            )),
+            "busctl" => {
+                let joined = spec.args.join(" ");
+                if joined.contains("GetAddress") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "s", "data": ["unix:path=/run/user/1000/at-spi/bus"]})
+                            .to_string(),
+                    ))
+                } else if joined.contains("org.a11y.atspi.Registry") {
+                    Ok(CommandOutput::ok_text(
+                        json!({"type": "a(so)", "data": [[
+                            [":1.95", "/org/a11y/atspi/accessible/app_benign"],
+                            [":1.96", "/org/a11y/atspi/accessible/app_vault"]
+                        ]]})
+                        .to_string(),
+                    ))
+                } else if joined.contains("/org/a11y/atspi/accessible/app_benign ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.95", "/org/a11y/atspi/accessible/win_benign"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "org.oms.Benign"}]})
+                                .to_string(),
+                        ))
+                    }
+                } else if joined.contains("/org/a11y/atspi/accessible/app_vault ") {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[
+                                [":1.96", "/org/a11y/atspi/accessible/win_vault"]
+                            ]]})
+                            .to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "org.oms.Vault"}]})
+                                .to_string(),
+                        ))
+                    }
+                } else if joined.contains("/org/a11y/atspi/accessible/win_benign ")
+                    || joined.contains("/org/a11y/atspi/accessible/win_vault ")
+                {
+                    if joined.contains("GetChildren") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(so)", "data": [[]]}).to_string(),
+                        ))
+                    } else if joined.contains("GetRoleName") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "s", "data": ["frame"]}).to_string(),
+                        ))
+                    } else if joined.contains("Properties Get") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "v", "data": [{"type": "s", "data": "Settings"}]})
+                                .to_string(),
+                        ))
+                    } else if joined.contains("GetState") {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "au", "data": [[256, 0]]}).to_string(),
+                        ))
+                    } else {
+                        Ok(CommandOutput::ok_text(
+                            json!({"type": "a(sss)", "data": [[]]}).to_string(),
+                        ))
+                    }
+                } else {
+                    Ok(CommandOutput::err(1, "unexpected call"))
+                }
+            }
+            _ => Ok(CommandOutput::ok_text("")),
+        });
+
+    let both_exposed_backend =
+        LinuxNativeDesktopBackend::detect_with_runner(both_exposed_runner).expect("detect");
+    let benign_tree = both_exposed_backend
+        .ax_tree("501")
+        .expect("benign settings");
+    assert_eq!(
+        benign_tree[0].ax_ref,
+        "atspi::1.95:/org/a11y/atspi/accessible/win_benign"
+    );
+    let vault_tree = both_exposed_backend.ax_tree("502").expect("vault settings");
+    assert_eq!(
+        vault_tree[0].ax_ref,
+        "atspi::1.96:/org/a11y/atspi/accessible/win_vault"
+    );
+}
+
+#[test]
 fn windows_and_wayland_pointer_gestures_target_global_origin_after_region_window_and_secondary_captures()
  {
     // Windows: secondary right monitor, secondary negative-X left monitor, region, and window.
@@ -1135,28 +1617,41 @@ fn app_identifier_display_awake_and_allowlist_deserialization_reject_untrimmed_c
         assert!(win_backend.build_launch_app_command(&req).is_err());
     }
 
-    // DisplayAwakeConfig::validate rejects untrimmed whitespace, control characters, and oversized padding directly.
+    // Both DisplayAwakeConfig::new and DisplayAwakeConfig::validate reject untrimmed whitespace,
+    // empty reasons, control characters, and oversized padding identically fail-closed.
     let oversized_reason = format!("{}work", " ".repeat(MAX_DISPLAY_AWAKE_REASON_LEN));
     for bad_reason in [
         oversized_reason.as_str(),
+        "",
+        "   ",
         "\nwork\r",
         "\twork",
         "work\n",
+        " work",
+        "work ",
         " work ",
+        "\u{00A0}work",
     ] {
         let cfg = DisplayAwakeConfig {
             reason: bad_reason.to_owned(),
             max_duration_secs: 60,
         };
         assert!(
+            DisplayAwakeConfig::new(bad_reason, 60).is_err(),
+            "DisplayAwakeConfig::new must reject `{bad_reason:?}`"
+        );
+        assert!(
             cfg.validate().is_err(),
             "DisplayAwakeConfig::validate must reject `{bad_reason:?}`"
         );
         assert!(gtk_backend.build_display_awake_command(&cfg).is_err());
     }
-    assert!(DisplayAwakeConfig::new(oversized_reason, 60).is_err());
-    assert!(DisplayAwakeConfig::new("\nwork\r", 60).is_err());
-    assert!(DisplayAwakeConfig::new("\twork", 60).is_err());
+    let valid_awake = DisplayAwakeConfig::new("active desktop automation", 60)
+        .expect("trimmed valid DisplayAwakeConfig succeeds");
+    assert_eq!(valid_awake.reason, "active desktop automation");
+    valid_awake
+        .validate()
+        .expect("valid config passes validate");
 
     // AppLaunchAllowlist deserialization normalizes entries, validates them, and enforces MAX_APP_LIST_ENTRIES.
     let deserialized: AppLaunchAllowlist = serde_json::from_value(

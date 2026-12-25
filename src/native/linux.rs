@@ -707,15 +707,16 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
             let same_app_title_count = wins
                 .iter()
                 .filter(|win| {
-                    !target.app.is_empty()
-                        && win.app.eq_ignore_ascii_case(&target.app)
-                        && win.title == target.title
+                    win.app.eq_ignore_ascii_case(&target.app) && win.title == target.title
                 })
                 .count();
+            let same_title_count = wins.iter().filter(|win| win.title == target.title).count();
             Some(AtspiWindowHint {
                 window: target,
+                listed_windows: wins.as_slice(),
                 app_window_count,
                 same_app_title_count,
+                same_title_count,
             })
         });
         query_atspi_window_tree(

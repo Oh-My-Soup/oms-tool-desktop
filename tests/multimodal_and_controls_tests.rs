@@ -21,9 +21,10 @@ use oms_tool_desktop::{
     DESKTOP_ACT_TOOL_ID, DESKTOP_LAUNCH_APP_CAPABILITY_HANDLE, DESKTOP_OBSERVE_CAPABILITY_HANDLE,
     DESKTOP_OBSERVE_TOOL_ID, DESKTOP_TOOL_ID, DesktopActTool, DesktopError, DesktopObserveTool,
     DesktopSupervisor, DesktopTool, DisplayAwakeConfig, EscapeTakeoverGuard, GestureSpec,
-    LaunchAppRequest, Modifiers, MouseButton, PNG_MEDIA_TYPE, SimulatedEscapeMonitor,
-    VirtualDesktopEvent, VirtualLinuxDesktopBackend, classify_desktop_invocation,
-    decode_png_to_rgba, desktop_launch_app_handle, sniff_png_dimensions,
+    LaunchAppRequest, MAX_APP_ID_LEN, Modifiers, MouseButton, PNG_MEDIA_TYPE,
+    SimulatedEscapeMonitor, VirtualDesktopEvent, VirtualLinuxDesktopBackend,
+    classify_desktop_invocation, decode_png_to_rgba, desktop_launch_app_handle,
+    sniff_png_dimensions,
 };
 use serde_json::{Value, json};
 
@@ -697,6 +698,165 @@ async fn launch_app_enforces_explicit_allowlist_and_capability_grants_including_
         .filter(|event| matches!(event, VirtualDesktopEvent::LaunchApp { .. }))
         .collect();
     assert_eq!(recorded_launches.len(), 1);
+}
+
+#[tokio::test]
+async fn scoped_launch_app_capability_rejects_untrimmed_control_and_oversized_targets_fail_closed()
+{
+    let mut sup = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    sup.set_app_launch_allowlist(
+        AppLaunchAllowlist::from_allowed(["org.gnome.Calculator"]).expect("allowlist"),
+    );
+
+    let shared = Arc::new(Mutex::new(sup));
+    let unified = DesktopTool::from_supervisor(Arc::clone(&shared));
+    let act_tool = DesktopActTool::new(Arc::clone(&shared));
+
+    let calc_handle = desktop_launch_app_handle("org.gnome.Calculator");
+    let scoped_grant = cap_handles(&[&calc_handle]);
+
+    let oversized_padded = format!("{}org.gnome.Calculator", " ".repeat(MAX_APP_ID_LEN));
+    let invalid_targets = [
+        " org.gnome.Calculator ",
+        " org.gnome.Calculator",
+        "org.gnome.Calculator ",
+        "\norg.gnome.Calculator\r",
+        "\torg.gnome.Calculator",
+        "org.gnome.Calculator\0",
+        oversized_padded.as_str(),
+    ];
+
+    let mut next_call_id = 300u64;
+    for bad_target in invalid_targets {
+        for (tool_name, result) in [
+            (
+                "desktop.launch_app",
+                unified
+                    .execute(
+                        make_invocation(
+                            next_call_id,
+                            DESKTOP_TOOL_ID,
+                            json!({ "action": "launch_app", "app": bad_target }),
+                            scoped_grant.clone(),
+                        ),
+                        make_ctx(next_call_id),
+                    )
+                    .await,
+            ),
+            (
+                "desktop_act.launch_app",
+                act_tool
+                    .execute(
+                        make_invocation(
+                            next_call_id + 1,
+                            DESKTOP_ACT_TOOL_ID,
+                            json!({ "action": "launch_app", "app": bad_target }),
+                            scoped_grant.clone(),
+                        ),
+                        make_ctx(next_call_id + 1),
+                    )
+                    .await,
+            ),
+            (
+                "desktop.call(apps.open)",
+                unified
+                    .execute(
+                        make_invocation(
+                            next_call_id + 2,
+                            DESKTOP_TOOL_ID,
+                            json!({
+                                "action": "call",
+                                "chain": [{ "method": "apps.open", "args": [bad_target] }]
+                            }),
+                            scoped_grant.clone(),
+                        ),
+                        make_ctx(next_call_id + 2),
+                    )
+                    .await,
+            ),
+            (
+                "desktop_act.call(apps.open)",
+                act_tool
+                    .execute(
+                        make_invocation(
+                            next_call_id + 3,
+                            DESKTOP_ACT_TOOL_ID,
+                            json!({
+                                "action": "call",
+                                "chain": [{ "method": "apps.open", "args": [bad_target] }]
+                            }),
+                            scoped_grant.clone(),
+                        ),
+                        make_ctx(next_call_id + 3),
+                    )
+                    .await,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(SdkError::CapabilityDenied(_))),
+                "{tool_name} must deny invalid scoped launch target `{bad_target:?}` at capability check, got: {result:?}"
+            );
+        }
+        next_call_id += 4;
+    }
+
+    // Confirm zero invalid launch requests ever reached the backend.
+    {
+        let guard = shared.lock().expect("sup lock");
+        assert!(
+            guard
+                .backend()
+                .recorded_events()
+                .iter()
+                .all(|event| !matches!(event, VirtualDesktopEvent::LaunchApp { .. })),
+            "rejected scoped launch targets must never reach the backend"
+        );
+    }
+
+    // Exact valid identifier with the same scoped grant succeeds cleanly.
+    let valid_launch = unified
+        .execute(
+            make_invocation(
+                next_call_id,
+                DESKTOP_TOOL_ID,
+                json!({ "action": "launch_app", "app": "org.gnome.Calculator" }),
+                scoped_grant,
+            ),
+            make_ctx(next_call_id),
+        )
+        .await
+        .expect("exact valid target with matching scoped grant succeeds");
+    assert_eq!(
+        valid_launch.details_json["resolved_id"],
+        "org.gnome.Calculator"
+    );
+
+    // Tool-level `hold_display_awake` also rejects untrimmed leading/trailing spaces fail-closed.
+    let untrimmed_hold = unified
+        .execute(
+            make_invocation(
+                next_call_id + 1,
+                DESKTOP_TOOL_ID,
+                json!({
+                    "action": "hold_display_awake",
+                    "reason": " work ",
+                    "max_duration_secs": 60
+                }),
+                cap_handles(&[DESKTOP_ACT_CAPABILITY_HANDLE]),
+            ),
+            make_ctx(next_call_id + 1),
+        )
+        .await
+        .expect_err("hold_display_awake must reject untrimmed reason");
+    assert!(matches!(untrimmed_hold, SdkError::InvalidArgument(_)));
+    assert_eq!(
+        shared
+            .lock()
+            .expect("sup lock")
+            .backend()
+            .active_display_awake_holds(),
+        0
+    );
 }
 
 #[tokio::test]

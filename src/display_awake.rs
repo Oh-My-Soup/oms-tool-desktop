@@ -72,21 +72,15 @@ fn validate_duration_secs(max_duration_secs: u32) -> Result<(), DesktopError> {
 
 impl DisplayAwakeConfig {
     /// Construct and validate a bounded [`DisplayAwakeConfig`], rejecting oversized input,
-    /// control characters, empty reasons, and out-of-range durations fail-closed (`CS-34`, `CS-37`).
+    /// control characters, leading/trailing whitespace, empty reasons, and out-of-range durations
+    /// fail-closed (`CS-34`, `CS-37`).
     pub fn new(reason: impl Into<String>, max_duration_secs: u32) -> Result<Self, DesktopError> {
-        let raw_reason = reason.into();
-        validate_reason_bounds_and_controls(&raw_reason)?;
-        let trimmed = raw_reason.trim();
-        if trimmed.is_empty() {
-            return Err(DesktopError::InvalidCallChain {
-                message: "display-awake hold reason must not be empty".to_owned(),
-            });
-        }
-        validate_duration_secs(max_duration_secs)?;
-        Ok(Self {
-            reason: trimmed.to_owned(),
+        let config = Self {
+            reason: reason.into(),
             max_duration_secs,
-        })
+        };
+        config.validate()?;
+        Ok(config)
     }
 
     /// Validate an already-constructed [`DisplayAwakeConfig`] directly against `self.reason`
