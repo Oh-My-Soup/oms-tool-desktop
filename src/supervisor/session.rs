@@ -380,20 +380,22 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         };
         for win in &windows {
             let should_check = win.focused || target_window_id == Some(win.id.as_str());
-            if should_check {
-                let roots = match self.backend.ax_tree(&win.id) {
-                    Ok(roots) => roots,
-                    Err(error) => {
-                        return Some(format!(
-                            "could not check window `{}` for a focused password field, because reading its accessibility tree failed: {error}",
-                            win.id
-                        ));
-                    }
-                };
-                for root in &roots {
-                    if let Some(sec_node) = root.focused_secure_node() {
-                        return Some(format_secure_node_reason(sec_node, &win.id));
-                    }
+            if !should_check {
+                continue;
+            }
+
+            let roots = match self.backend.ax_tree(&win.id) {
+                Ok(roots) => roots,
+                Err(error) => {
+                    return Some(format!(
+                        "could not check window `{}` for a focused password field, because reading its accessibility tree failed: {error}",
+                        win.id
+                    ));
+                }
+            };
+            for root in &roots {
+                if let Some(sec_node) = root.focused_secure_node() {
+                    return Some(format_secure_node_reason(sec_node, &win.id));
                 }
             }
         }
