@@ -173,6 +173,12 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
             "ref" => {
                 let raw_ref = extract_str_arg(&root.args, 0, "ax_ref")?;
                 let norm_ref = normalize_ax_ref(raw_ref);
+                if matches!(
+                    step.method.as_str(),
+                    "press" | "click" | "perform" | "setValue" | "set_value"
+                ) {
+                    self.check_secure_input_freeze("act", None)?;
+                }
                 let (win_id, node) = self.find_node_across_windows(&norm_ref)?;
                 match step.method.as_str() {
                     "value" => {

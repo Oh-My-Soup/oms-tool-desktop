@@ -12,10 +12,10 @@
 //!   PNG [`ScreenshotImageRef`] / [`oms_contracts::ContentBlock::ImageRef`] /
 //!   [`oms_contracts::ToolArtifact`] with verified SHA-256 digests and coordinate-safe `<= 1280x896`
 //!   bidirectional pointer transforms.
-//! - **Secure-Input / `PasswordText` Freeze**: fails closed (`SecureInputBlocked`) on `keys`, `type`,
-//!   `paste`, and unredacted captures whenever `backend.secure_input_active()` is true or a protected
-//!   `AxNode` (`role == AxRole::PasswordText` / `is_secure == true`) is focused or visible, or when
-//!   the backend cannot tell.
+//! - **Secure-Input / `PasswordText` Freeze**: fails closed (`SecureInputBlocked`) on `gesture`,
+//!   `act`, `keys`, `type`, `paste`, mutating `call` chains, and unredacted captures whenever
+//!   `backend.secure_input_active()` is true or a protected `AxNode` (`role == AxRole::PasswordText`
+//!   / `is_secure == true`) is focused or visible, or when the backend cannot tell.
 //! - **Physical Escape & User Takeover Fencing**: [`EscapeTakeoverGuard`] and
 //!   `trigger_user_takeover()` immediately fence out all mutating agent calls (`UserTakeoverActive`)
 //!   until explicitly acknowledged and released by a strictly newer owner epoch.

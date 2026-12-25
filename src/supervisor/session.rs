@@ -436,7 +436,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         None
     }
 
-    fn check_secure_input_freeze(
+    pub(super) fn check_secure_input_freeze(
         &self,
         operation: &str,
         target_window_id: Option<&str>,
@@ -788,6 +788,11 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
 
     /// Targeted AX element action by AX `ref` or human-readable `title`/`intent`, with `dry_run`
     /// support and optional immediate `expect` post-condition verification!
+    ///
+    /// Every non-`dry_run` action (`press`, `type`, `set_value`) fails closed on user/Escape
+    /// takeover (`UserTakeoverActive`), active OS secure input or a focused `PasswordText` node
+    /// (`SecureInputBlocked`), unlisted target windows (`WindowNotFound`), or targeting a
+    /// `PasswordText` / `is_secure` node directly.
     pub fn act(
         &mut self,
         req: DesktopActRequest,
@@ -795,9 +800,7 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
     ) -> Result<DesktopActOutcome, DesktopError> {
         if !req.dry_run {
             self.check_mutation_lease(caller_epoch)?;
-            if req.type_text.is_some() || req.set_value.is_some() {
-                self.check_secure_input_freeze("act", Some(&req.window_id))?;
-            }
+            self.check_input_target("act", Some(&req.window_id))?;
         }
 
         let roots = self.backend.ax_tree(&req.window_id)?;
