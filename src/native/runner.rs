@@ -3,19 +3,22 @@
 //! test deterministically on Linux, macOS, and Windows (`#![forbid(unsafe_code)]`, `CS-34`, `CS-37`).
 
 use std::{
-    collections::BTreeMap,
+    collections::hash_map::RandomState,
     env, fmt,
-    fs::{self, File},
-    io::{Read, Write},
+    fs::{self, DirBuilder, File, OpenOptions},
+    hash::{BuildHasher as _, Hasher as _},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use sha2::{Digest as _, Sha256};
 
 use crate::{display_awake::DisplayAwakeLease, types::DesktopError};
 
@@ -28,6 +31,16 @@ pub const MAX_COMMAND_STDOUT_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum stderr bytes captured from a host desktop helper (`256 KiB`, `CS-37`).
 pub const MAX_COMMAND_STDERR_BYTES: usize = 256 * 1024;
 
+/// Bounded grace period to drain stdout/stderr pipes after the child process exits so
+/// background-forking tools (such as `xclip` or `wl-copy`) that inherit pipe FDs never hang.
+const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Chunk size for bounded concurrent pipe reads and writes (`CS-37`).
+const PIPE_IO_CHUNK_BYTES: usize = 8192;
+
+/// Maximum attempts to allocate a unique private capture directory (`CS-37`).
+const MAX_CAPTURE_DIR_ATTEMPTS: u32 = 8;
+
 /// Specification for executing a single host desktop utility without shell interpolation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -39,11 +52,12 @@ pub struct CommandSpec {
 
 impl fmt::Debug for CommandSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Redact raw stdin bytes in logs/Debug so pasted/typed secrets never leak (`CS-54`, `R19`).
+        // Redact both argv entries and raw stdin bytes in Debug/logs so typed/pasted secrets
+        // or sensitive launch arguments never leak (`CS-54`, `R19`).
         formatter
             .debug_struct("CommandSpec")
             .field("program", &self.program)
-            .field("args", &self.args)
+            .field("arg_count", &self.args.len())
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
             .field("timeout_ms", &self.timeout_ms)
             .finish()
@@ -219,7 +233,7 @@ impl DisplayAwakeLease for ScopedProcessDisplayAwakeLease {
     }
 }
 
-/// Safe host command execution bridge implemented by [`HostCommandRunner`] and [`MockCommandRunner`].
+/// Safe host command execution bridge implemented by [`HostCommandRunner`] and [`crate::MockCommandRunner`].
 pub trait CommandRunner: Send + Sync {
     /// Locate `program` on `PATH` and return its resolved executable path if present.
     fn which(&self, program: &str) -> Option<String>;
@@ -256,17 +270,17 @@ impl HostCommandRunner {
     }
 }
 
-struct TempFileGuard {
-    path: PathBuf,
+struct TempCaptureDirGuard {
+    dir: PathBuf,
 }
 
-impl Drop for TempFileGuard {
+impl Drop for TempCaptureDirGuard {
     fn drop(&mut self) {
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "best-effort temp file cleanup in Drop"
+            reason = "best-effort private capture directory cleanup in Drop"
         )]
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -378,56 +392,37 @@ impl CommandRunner for HostCommandRunner {
             DesktopError::Backend(format!("failed to spawn `{}`: {err}", spec.program))
         })?;
 
-        if let Some(ref input) = spec.stdin {
-            if let Some(mut stdin_pipe) = child.stdin.take() {
-                stdin_pipe.write_all(input).map_err(|err| {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "killing child after stdin failure is best-effort"
-                    )]
-                    let _ = child.kill();
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "reaping child after stdin failure is best-effort"
-                    )]
-                    let _ = child.wait();
-                    DesktopError::Backend(format!(
-                        "failed writing stdin to `{}`: {err}",
-                        spec.program
-                    ))
-                })?;
+        let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms.max(1));
+        let stdin_writer = spawn_stdin_writer(child.stdin.take(), spec.stdin.clone());
+        let stdout_collector =
+            spawn_stream_collector(child.stdout.take(), MAX_COMMAND_STDOUT_BYTES);
+        let stderr_collector =
+            spawn_stream_collector(child.stderr.take(), MAX_COMMAND_STDERR_BYTES);
+
+        let exit_code = match wait_child_with_deadline(&mut child, deadline, &spec.program) {
+            Ok(code) => code,
+            Err(err) => {
+                if let Some(ref writer) = stdin_writer {
+                    writer.cancel();
+                }
+                stdout_collector.abandon();
+                stderr_collector.abandon();
+                return Err(err);
+            }
+        };
+
+        let drain_deadline = deadline.min(Instant::now() + POST_EXIT_DRAIN_GRACE);
+        let stdout =
+            stdout_collector.finish_before(drain_deadline, MAX_COMMAND_STDOUT_BYTES, "stdout")?;
+        let stderr =
+            stderr_collector.finish_before(drain_deadline, MAX_COMMAND_STDERR_BYTES, "stderr")?;
+
+        if let Some(writer) = stdin_writer {
+            let stdin_res = writer.finish_before(drain_deadline, &spec.program);
+            if exit_code == 0 {
+                stdin_res?;
             }
         }
-
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms.max(1));
-
-        let (stdout_res, stderr_res, exit_res) = thread::scope(|scope| {
-            let stdout_handle = scope.spawn(move || {
-                read_bounded_stream(stdout_pipe, MAX_COMMAND_STDOUT_BYTES, "stdout")
-            });
-            let stderr_handle = scope.spawn(move || {
-                read_bounded_stream(stderr_pipe, MAX_COMMAND_STDERR_BYTES, "stderr")
-            });
-
-            let status_result = wait_child_with_deadline(&mut child, deadline, &spec.program);
-            let out_bytes = stdout_handle.join().unwrap_or_else(|_| {
-                Err(DesktopError::Backend(
-                    "stdout reader thread panicked".to_owned(),
-                ))
-            });
-            let err_bytes = stderr_handle.join().unwrap_or_else(|_| {
-                Err(DesktopError::Backend(
-                    "stderr reader thread panicked".to_owned(),
-                ))
-            });
-            (out_bytes, err_bytes, status_result)
-        });
-
-        let exit_code = exit_res?;
-        let stdout = stdout_res?;
-        let stderr = stderr_res?;
 
         Ok(CommandOutput {
             exit_code,
@@ -441,10 +436,14 @@ impl CommandRunner for HostCommandRunner {
         build_spec: &dyn Fn(&str) -> CommandSpec,
     ) -> Result<Vec<u8>, DesktopError> {
         let seq = self.temp_counter.fetch_add(1, Ordering::Relaxed);
-        let file_name = format!("oms-tool-desktop-capture-{}-{seq}.png", std::process::id());
-        let path = env::temp_dir().join(file_name);
-        let guard = TempFileGuard { path: path.clone() };
-        let path_str = guard.path.to_str().ok_or_else(|| {
+        let capture_dir = create_private_capture_dir(seq)?;
+        let guard = TempCaptureDirGuard {
+            dir: capture_dir.clone(),
+        };
+        let file_path = capture_dir.join("capture.png");
+        precreate_exclusive_capture_file(&file_path)?;
+
+        let path_str = file_path.to_str().ok_or_else(|| {
             DesktopError::Backend("temporary capture path is not valid UTF-8".to_owned())
         })?;
 
@@ -452,17 +451,35 @@ impl CommandRunner for HostCommandRunner {
         let output = self.run(&spec)?;
         output.ensure_success(&spec.program)?;
 
-        let file = File::open(&guard.path).map_err(|err| {
+        let meta = fs::symlink_metadata(&file_path).map_err(|err| {
             DesktopError::Backend(format!(
                 "capture utility `{}` did not create output PNG: {err}",
                 spec.program
             ))
         })?;
-        let cap = u64::try_from(MAX_COMMAND_STDOUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-        let mut bytes = Vec::new();
-        file.take(cap).read_to_end(&mut bytes).map_err(|err| {
-            DesktopError::Backend(format!("failed reading captured PNG file: {err}"))
-        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(DesktopError::Backend(format!(
+                "capture utility `{}` output path is not a regular file",
+                spec.program
+            )));
+        }
+
+        let bytes = {
+            let file = File::open(&file_path).map_err(|err| {
+                DesktopError::Backend(format!(
+                    "capture utility `{}` output PNG could not be opened: {err}",
+                    spec.program
+                ))
+            })?;
+            let cap = u64::try_from(MAX_COMMAND_STDOUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+            let mut buf = Vec::new();
+            file.take(cap).read_to_end(&mut buf).map_err(|err| {
+                DesktopError::Backend(format!("failed reading captured PNG file: {err}"))
+            })?;
+            buf
+        };
+        drop(guard);
+
         if bytes.len() > MAX_COMMAND_STDOUT_BYTES {
             return Err(DesktopError::Backend(format!(
                 "captured PNG file exceeded maximum of {MAX_COMMAND_STDOUT_BYTES} bytes"
@@ -495,26 +512,313 @@ impl CommandRunner for HostCommandRunner {
     }
 }
 
-fn read_bounded_stream<R: Read>(
+struct StreamCollectorState {
+    buf: Vec<u8>,
+    eof: bool,
+    overflowed: bool,
+    io_error: Option<String>,
+}
+
+struct BoundedStreamCollector {
+    state: Mutex<StreamCollectorState>,
+    done: Condvar,
+    abandoned: AtomicBool,
+}
+
+impl BoundedStreamCollector {
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    fn finish_before(
+        &self,
+        drain_deadline: Instant,
+        max_bytes: usize,
+        label: &str,
+    ) -> Result<Vec<u8>, DesktopError> {
+        let mut guard = self.state.lock().map_err(|_| {
+            DesktopError::Backend(format!("host command {label} collector mutex poisoned"))
+        })?;
+        while !guard.eof {
+            let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) =
+                self.done.wait_timeout(guard, remaining).map_err(|_| {
+                    DesktopError::Backend(format!("host command {label} collector mutex poisoned"))
+                })?;
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        self.abandoned.store(true, Ordering::Release);
+        if guard.overflowed {
+            return Err(DesktopError::Backend(format!(
+                "host command {label} exceeded maximum bound of {max_bytes} bytes"
+            )));
+        }
+        if let Some(ref err) = guard.io_error {
+            return Err(DesktopError::Backend(format!(
+                "failed reading command {label}: {err}"
+            )));
+        }
+        Ok(std::mem::take(&mut guard.buf))
+    }
+}
+
+fn spawn_stream_collector<R: Read + Send + 'static>(
     stream: Option<R>,
     max_bytes: usize,
-    label: &str,
-) -> Result<Vec<u8>, DesktopError> {
-    let Some(reader) = stream else {
-        return Ok(Vec::new());
+) -> Arc<BoundedStreamCollector> {
+    let collector = Arc::new(BoundedStreamCollector {
+        state: Mutex::new(StreamCollectorState {
+            buf: Vec::new(),
+            eof: stream.is_none(),
+            overflowed: false,
+            io_error: None,
+        }),
+        done: Condvar::new(),
+        abandoned: AtomicBool::new(false),
+    });
+    let Some(mut reader) = stream else {
+        return collector;
     };
-    let cap = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut buf = Vec::new();
-    reader
-        .take(cap)
-        .read_to_end(&mut buf)
-        .map_err(|err| DesktopError::Backend(format!("failed reading command {label}: {err}")))?;
-    if buf.len() > max_bytes {
-        return Err(DesktopError::Backend(format!(
-            "host command {label} exceeded maximum bound of {max_bytes} bytes"
-        )));
+    let worker = Arc::clone(&collector);
+    let _thread = thread::spawn(move || {
+        let mut chunk = [0u8; PIPE_IO_CHUNK_BYTES];
+        loop {
+            if worker.abandoned.load(Ordering::Acquire) {
+                break;
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    if let Ok(mut guard) = worker.state.lock() {
+                        guard.eof = true;
+                    }
+                    worker.done.notify_all();
+                    break;
+                }
+                Ok(count) => {
+                    if worker.abandoned.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut should_stop = false;
+                    if let Ok(mut guard) = worker.state.lock() {
+                        let remaining = max_bytes.saturating_sub(guard.buf.len());
+                        if count > remaining {
+                            guard.overflowed = true;
+                            guard.eof = true;
+                            should_stop = true;
+                        } else if let Some(slice) = chunk.get(..count) {
+                            guard.buf.extend_from_slice(slice);
+                        }
+                    } else {
+                        break;
+                    }
+                    if should_stop {
+                        worker.done.notify_all();
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => {
+                    if let Ok(mut guard) = worker.state.lock() {
+                        guard.io_error = Some(err.to_string());
+                        guard.eof = true;
+                    }
+                    worker.done.notify_all();
+                    break;
+                }
+            }
+        }
+    });
+    collector
+}
+
+struct StdinWriterState {
+    finished: bool,
+    io_error: Option<String>,
+}
+
+struct StdinWriterHandle {
+    state: Mutex<StdinWriterState>,
+    done: Condvar,
+    cancelled: AtomicBool,
+}
+
+impl StdinWriterHandle {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
     }
-    Ok(buf)
+
+    fn finish_before(&self, drain_deadline: Instant, program: &str) -> Result<(), DesktopError> {
+        let mut guard = self.state.lock().map_err(|_| {
+            DesktopError::Backend(format!("host command `{program}` stdin mutex poisoned"))
+        })?;
+        while !guard.finished {
+            let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) =
+                self.done.wait_timeout(guard, remaining).map_err(|_| {
+                    DesktopError::Backend(format!("host command `{program}` stdin mutex poisoned"))
+                })?;
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        self.cancelled.store(true, Ordering::Release);
+        if !guard.finished {
+            return Err(DesktopError::Backend(format!(
+                "timed out writing stdin to `{program}`"
+            )));
+        }
+        if let Some(ref err) = guard.io_error {
+            return Err(DesktopError::Backend(format!(
+                "failed writing stdin to `{program}`: {err}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn spawn_stdin_writer(
+    stdin_pipe: Option<ChildStdin>,
+    payload: Option<Vec<u8>>,
+) -> Option<Arc<StdinWriterHandle>> {
+    let (mut pipe, bytes) = (stdin_pipe?, payload?);
+    let handle = Arc::new(StdinWriterHandle {
+        state: Mutex::new(StdinWriterState {
+            finished: false,
+            io_error: None,
+        }),
+        done: Condvar::new(),
+        cancelled: AtomicBool::new(false),
+    });
+    let worker = Arc::clone(&handle);
+    let _thread = thread::spawn(move || {
+        let mut offset = 0usize;
+        let mut err_msg: Option<String> = None;
+        while offset < bytes.len() {
+            if worker.cancelled.load(Ordering::Acquire) {
+                err_msg = Some("stdin write cancelled".to_owned());
+                break;
+            }
+            let end = offset.saturating_add(PIPE_IO_CHUNK_BYTES).min(bytes.len());
+            let Some(slice) = bytes.get(offset..end) else {
+                break;
+            };
+            match pipe.write(slice) {
+                Ok(0) => {
+                    err_msg = Some("unexpected EOF while writing stdin".to_owned());
+                    break;
+                }
+                Ok(written) => {
+                    offset = offset.saturating_add(written);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => {
+                    err_msg = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+        drop(pipe);
+        if let Ok(mut guard) = worker.state.lock() {
+            guard.io_error = err_msg;
+            guard.finished = true;
+        }
+        worker.done.notify_all();
+    });
+    Some(handle)
+}
+
+fn private_dir_builder() -> DirBuilder {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        DirBuilder::new()
+    }
+}
+
+fn create_private_capture_dir(seq: u64) -> Result<PathBuf, DesktopError> {
+    let base = env::temp_dir();
+    for attempt in 0..MAX_CAPTURE_DIR_ATTEMPTS {
+        let token = generate_capture_dir_token(seq, attempt);
+        let dir_path = base.join(format!("oms-desktop-cap-{token}"));
+        let builder = private_dir_builder();
+        match builder.create(&dir_path) {
+            Ok(()) => return Ok(dir_path),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(DesktopError::Backend(format!(
+                    "failed to create private capture directory: {err}"
+                )));
+            }
+        }
+    }
+    Err(DesktopError::Backend(
+        "failed to allocate unique private capture directory after retries".to_owned(),
+    ))
+}
+
+fn precreate_exclusive_capture_file(path: &Path) -> Result<(), DesktopError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|err| {
+        DesktopError::Backend(format!(
+            "failed to create exclusive temporary capture file: {err}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn generate_capture_dir_token(seq: u64, attempt: u32) -> String {
+    let mut hasher = Sha256::new();
+    for idx in 0..4u64 {
+        let mut rnd = RandomState::new().build_hasher();
+        rnd.write_u64(seq);
+        rnd.write_u32(attempt);
+        rnd.write_u64(idx);
+        hasher.update(rnd.finish().to_le_bytes());
+    }
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(attempt.to_le_bytes());
+    if let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.update(since_epoch.as_nanos().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            hex.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            hex.push(char::from(lo));
+        }
+    }
+    hex
 }
 
 fn wait_child_with_deadline(
@@ -567,210 +871,5 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
-    }
-}
-
-type MockHandler = Arc<dyn Fn(&CommandSpec) -> Result<CommandOutput, DesktopError> + Send + Sync>;
-
-struct MockCommandRunnerState {
-    env: Mutex<BTreeMap<String, String>>,
-    tools: Mutex<BTreeMap<String, String>>,
-    recorded: Mutex<Vec<CommandSpec>>,
-    scoped_specs: Mutex<Vec<CommandSpec>>,
-    handler: Mutex<Option<MockHandler>>,
-    active_children: AtomicUsize,
-    terminated_children: AtomicUsize,
-}
-
-/// Deterministic, cross-platform mock [`CommandRunner`] recording every command plan and
-/// tracking scoped child lifecycles (`systemd-inhibit`, `caffeinate`, PowerShell inhibitors).
-#[derive(Clone)]
-pub struct MockCommandRunner {
-    state: Arc<MockCommandRunnerState>,
-}
-
-impl Default for MockCommandRunner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Debug for MockCommandRunner {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MockCommandRunner")
-            .field("recorded_count", &self.recorded_commands().len())
-            .field("active_scoped_children", &self.active_scoped_children())
-            .finish()
-    }
-}
-
-struct MockChildHandle {
-    state: Arc<MockCommandRunnerState>,
-    running: AtomicBool,
-}
-
-impl CommandChildHandle for MockChildHandle {
-    fn terminate(&self) -> Result<(), DesktopError> {
-        if self.running.swap(false, Ordering::AcqRel) {
-            let _prev = self.state.active_children.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |count| Some(count.saturating_sub(1)),
-            );
-            let _prev = self.state.terminated_children.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |count| Some(count.saturating_add(1)),
-            );
-        }
-        Ok(())
-    }
-
-    fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for MockChildHandle {
-    fn drop(&mut self) {
-        #[expect(clippy::let_underscore_must_use, reason = "Drop cannot return errors")]
-        let _ = self.terminate();
-    }
-}
-
-impl MockCommandRunner {
-    /// Construct an empty [`MockCommandRunner`] with no tools or environment variables.
-    pub fn new() -> Self {
-        Self {
-            state: Arc::new(MockCommandRunnerState {
-                env: Mutex::new(BTreeMap::new()),
-                tools: Mutex::new(BTreeMap::new()),
-                recorded: Mutex::new(Vec::new()),
-                scoped_specs: Mutex::new(Vec::new()),
-                handler: Mutex::new(None),
-                active_children: AtomicUsize::new(0),
-                terminated_children: AtomicUsize::new(0),
-            }),
-        }
-    }
-
-    /// Set a simulated environment variable (e.g. `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_SESSION_TYPE`).
-    pub fn with_env(self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        if let Ok(mut guard) = self.state.env.lock() {
-            guard.insert(key.into(), value.into());
-        }
-        self
-    }
-
-    /// Register a simulated host utility on `PATH`.
-    pub fn with_tool(self, program: impl Into<String>, resolved_path: impl Into<String>) -> Self {
-        if let Ok(mut guard) = self.state.tools.lock() {
-            guard.insert(program.into(), resolved_path.into());
-        }
-        self
-    }
-
-    /// Install a handler producing deterministic [`CommandOutput`] for each executed [`CommandSpec`].
-    pub fn with_handler<F>(self, handler: F) -> Self
-    where
-        F: Fn(&CommandSpec) -> Result<CommandOutput, DesktopError> + Send + Sync + 'static,
-    {
-        if let Ok(mut guard) = self.state.handler.lock() {
-            *guard = Some(Arc::new(handler));
-        }
-        self
-    }
-
-    /// Return all non-scoped commands executed so far in chronological order.
-    pub fn recorded_commands(&self) -> Vec<CommandSpec> {
-        self.state
-            .recorded
-            .lock()
-            .map_or_default(|guard| guard.clone())
-    }
-
-    /// Return all scoped child commands spawned so far (e.g. `systemd-inhibit`, `caffeinate`).
-    pub fn recorded_scoped_commands(&self) -> Vec<CommandSpec> {
-        self.state
-            .scoped_specs
-            .lock()
-            .map_or_default(|guard| guard.clone())
-    }
-
-    /// Number of currently live scoped child handles.
-    pub fn active_scoped_children(&self) -> usize {
-        self.state.active_children.load(Ordering::Acquire)
-    }
-
-    /// Number of scoped child handles that have been terminated or dropped.
-    pub fn terminated_scoped_children(&self) -> usize {
-        self.state.terminated_children.load(Ordering::Acquire)
-    }
-}
-
-impl CommandRunner for MockCommandRunner {
-    fn which(&self, program: &str) -> Option<String> {
-        self.state
-            .tools
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(program).cloned())
-    }
-
-    fn env_var(&self, key: &str) -> Option<String> {
-        self.state
-            .env
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(key).cloned())
-            .filter(|val| !val.is_empty())
-    }
-
-    fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, DesktopError> {
-        spec.validate()?;
-        if let Ok(mut guard) = self.state.recorded.lock() {
-            guard.push(spec.clone());
-        }
-        let handler = self
-            .state
-            .handler
-            .lock()
-            .map_err(|_| DesktopError::Backend("mock runner handler mutex poisoned".to_owned()))?
-            .clone();
-        match handler {
-            Some(func) => func(spec),
-            None => Ok(CommandOutput::ok_text("")),
-        }
-    }
-
-    fn run_capture_file(
-        &self,
-        build_spec: &dyn Fn(&str) -> CommandSpec,
-    ) -> Result<Vec<u8>, DesktopError> {
-        let spec = build_spec("/tmp/oms-desktop-mock-capture.png");
-        let output = self.run(&spec)?;
-        output.ensure_success(&spec.program)?;
-        Ok(output.stdout)
-    }
-
-    fn spawn_scoped(
-        &self,
-        spec: &CommandSpec,
-    ) -> Result<Box<dyn CommandChildHandle>, DesktopError> {
-        spec.validate()?;
-        if let Ok(mut guard) = self.state.scoped_specs.lock() {
-            guard.push(spec.clone());
-        }
-        let _prev =
-            self.state
-                .active_children
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    Some(count.saturating_add(1))
-                });
-        Ok(Box::new(MockChildHandle {
-            state: Arc::clone(&self.state),
-            running: AtomicBool::new(true),
-        }))
     }
 }

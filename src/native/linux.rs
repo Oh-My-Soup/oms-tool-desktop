@@ -1,7 +1,8 @@
 //! Zero-`unsafe` Linux native desktop backend (`LinuxNativeDesktopBackend`) bridging Wayland/X11
-//! host utilities: `grim`/`scrot`/`import` capture, `ydotool`/`wtype`/`xdotool` input, AT-SPI2
-//! D-Bus (`busctl`/`gdbus`) bounded accessibility trees, `gtk-launch`/`xdg-open` app launch, and
-//! `systemd-inhibit` display-awake holds (`#![forbid(unsafe_code)]`).
+//! host utilities: `grim`/`scrot`/`import` capture, `ydotool`/`wtype`/`xdotool` input over `stdin`,
+//! real AT-SPI2 D-Bus (`busctl`/`gdbus`) bounded accessibility trees & actions,
+//! `gtk-launch --`/`xdg-open` app launch, and `systemd-inhibit` display-awake holds
+//! (`#![forbid(unsafe_code)]`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,13 +15,14 @@ use crate::{
     display_awake::{DisplayAwakeConfig, DisplayAwakeHold},
     keys::{GestureSpec, KeychordPolicy, ParsedKeychord, parse_and_validate_keychord},
     native::{
+        linux_atspi::{perform_atspi_ax_action, query_atspi_window_tree},
         linux_parse::{
             detect_linux_display_server, first_present, format_int_coord, format_wtype_chord_args,
-            format_xdotool_chord, format_ydotool_chord_args, parse_atspi_ax_json,
-            parse_linux_ps_apps, parse_sway_outputs_json, parse_sway_tree_windows,
-            parse_wlr_randr_outputs, parse_wmctrl_windows, parse_xrandr_outputs,
-            select_display_by_id_or_primary, select_first_tool, xdotool_button_num,
-            ydotool_button_code, ydotool_button_down, ydotool_button_up,
+            format_xdotool_chord, format_ydotool_chord_args, parse_linux_ps_apps,
+            parse_sway_outputs_json, parse_sway_tree_windows, parse_wlr_randr_outputs,
+            parse_wmctrl_windows, parse_xrandr_outputs, select_display_by_id_or_primary,
+            select_first_tool, xdotool_button_num, ydotool_button_code, ydotool_button_down,
+            ydotool_button_up,
         },
         runner::{CommandRunner, CommandSpec, HostCommandRunner, ScopedProcessDisplayAwakeLease},
     },
@@ -346,50 +348,10 @@ impl<R: CommandRunner> LinuxNativeDesktopBackend<R> {
         }
     }
 
-    /// Build the exact AT-SPI2 D-Bus [`CommandSpec`] for reading a window's accessibility tree.
-    pub fn build_ax_query_command(&self, window_id: &str) -> Result<CommandSpec, DesktopError> {
-        let Some(ax_tool) = self.toolchain.ax_tool else {
-            return Err(DesktopError::Backend(
-                "Linux AT-SPI2 inspection unavailable: neither `busctl` nor `gdbus` found on PATH"
-                    .to_owned(),
-            ));
-        };
-        let depth_arg = self.max_ax_depth.to_string();
-        match ax_tool {
-            LinuxAxTool::Busctl => Ok(CommandSpec::new(
-                "busctl",
-                [
-                    "--user",
-                    "--json=short",
-                    "call",
-                    "org.a11y.atspi.Registry",
-                    "/org/a11y/atspi/accessible/root",
-                    "org.a11y.atspi.Accessible",
-                    "GetTree",
-                    "su",
-                    window_id,
-                    &depth_arg,
-                ],
-            )),
-            LinuxAxTool::Gdbus => Ok(CommandSpec::new(
-                "gdbus",
-                [
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.a11y.atspi.Registry",
-                    "--object-path",
-                    "/org/a11y/atspi/accessible/root",
-                    "--method",
-                    "org.a11y.atspi.Accessible.GetTree",
-                    window_id,
-                    &depth_arg,
-                ],
-            )),
-        }
-    }
-
     /// Build the host [`CommandSpec`] for launching an allowlisted Linux application.
+    ///
+    /// Inserts `--` before positional operands for `gtk-launch` (preventing flag injection) and
+    /// fails closed if `request.args` is non-empty under `xdg-open` (`CS-34`).
     pub fn build_launch_app_command(
         &self,
         request: &LaunchAppRequest,
@@ -403,12 +365,27 @@ impl<R: CommandRunner> LinuxNativeDesktopBackend<R> {
         };
         match launch_tool {
             LinuxLaunchTool::GtkLaunch => {
-                let mut args = Vec::with_capacity(1 + request.args.len());
+                let mut args = Vec::with_capacity(2 + request.args.len());
+                args.push("--".to_owned());
                 args.push(request.app.clone());
                 args.extend(request.args.iter().cloned());
                 Ok(CommandSpec::new("gtk-launch", args))
             }
-            LinuxLaunchTool::XdgOpen => Ok(CommandSpec::new("xdg-open", [request.app.as_str()])),
+            LinuxLaunchTool::XdgOpen => {
+                if !request.args.is_empty() {
+                    return Err(DesktopError::Backend(
+                        "Linux app launch via `xdg-open` cannot forward launch arguments; install `gtk-launch` or omit `args`"
+                            .to_owned(),
+                    ));
+                }
+                if request.app.trim().starts_with('-') {
+                    return Err(DesktopError::InvalidCallChain {
+                        message: "application identifier for `xdg-open` must not start with `-`"
+                            .to_owned(),
+                    });
+                }
+                Ok(CommandSpec::new("xdg-open", [request.app.as_str()]))
+            }
         }
     }
 
@@ -437,17 +414,24 @@ impl<R: CommandRunner> LinuxNativeDesktopBackend<R> {
         ))
     }
 
-    fn capture_png_bytes(&self, display_id: Option<&str>) -> Result<Vec<u8>, DesktopError> {
+    fn capture_png_bytes(&self, display: &DesktopDisplay) -> Result<Vec<u8>, DesktopError> {
         match self.toolchain.capture_tool {
-            LinuxCaptureTool::Grim | LinuxCaptureTool::Import => {
-                let spec = self.build_capture_command(display_id, None);
+            LinuxCaptureTool::Grim => {
+                let spec = self.build_capture_command(Some(&display.id), None);
                 let out = self.runner.run(&spec)?;
                 out.ensure_success(&spec.program)?;
                 Ok(out.stdout)
             }
-            LinuxCaptureTool::Scrot => self
-                .runner
-                .run_capture_file(&|path| self.build_capture_command(display_id, Some(path))),
+            LinuxCaptureTool::Scrot | LinuxCaptureTool::Import => {
+                let display_region = CaptureRegion {
+                    x: display.x,
+                    y: display.y,
+                    width: display.pixel_width,
+                    height: display.pixel_height,
+                };
+                display_region.validate()?;
+                self.capture_region_png_bytes(display_region)
+            }
         }
     }
 
@@ -620,7 +604,7 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
             out.ensure_success(&spec.program)?;
             parse_sway_tree_windows(&out.stdout_utf8()?)
         } else {
-            let spec = CommandSpec::new("wmctrl", ["-lpG"]);
+            let spec = CommandSpec::new("wmctrl", ["-lpGx"]);
             let out = self.runner.run(&spec)?;
             out.ensure_success(&spec.program)?;
             let active_id = if self.runner.which("xdotool").is_some() {
@@ -690,10 +674,27 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
     }
 
     fn ax_tree(&self, window_id: &str) -> Result<Vec<AxNode>, DesktopError> {
-        let spec = self.build_ax_query_command(window_id)?;
-        let out = self.runner.run(&spec)?;
-        out.ensure_success(&spec.program)?;
-        parse_atspi_ax_json(&out.stdout_utf8()?, self.max_ax_depth, self.max_ax_nodes)
+        let Some(ax_tool) = self.toolchain.ax_tool else {
+            return Err(DesktopError::Backend(
+                "Linux AT-SPI2 inspection unavailable: neither `busctl` nor `gdbus` found on PATH"
+                    .to_owned(),
+            ));
+        };
+        let window_hint = if window_id.starts_with("atspi:") {
+            None
+        } else {
+            self.list_windows()
+                .ok()
+                .and_then(|wins| wins.into_iter().find(|win| win.id == window_id))
+        };
+        query_atspi_window_tree(
+            &self.runner,
+            ax_tool,
+            window_id,
+            window_hint.as_ref(),
+            self.max_ax_depth,
+            self.max_ax_nodes,
+        )
     }
 
     fn capture_raw_frame(
@@ -702,7 +703,7 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
     ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
         let displays = self.displays()?;
         let display = select_display_by_id_or_primary(displays, display_id, "Linux")?;
-        let png = self.capture_png_bytes(Some(&display.id))?;
+        let png = self.capture_png_bytes(&display)?;
         let frame = decode_png_to_rgba(&png)?;
         Ok((display, frame))
     }
@@ -712,9 +713,9 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
         display_id: Option<&str>,
         region: CaptureRegion,
     ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
-        region.validate()?;
         let displays = self.displays()?;
         let display = select_display_by_id_or_primary(displays, display_id, "Linux")?;
+        region.validate_within_display(&display)?;
         if let Ok(png) = self.capture_region_png_bytes(region) {
             Ok((display, decode_png_to_rgba(&png)?))
         } else {
@@ -752,17 +753,17 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
             .unwrap_or(self.toolchain.input_tool);
         match tool {
             LinuxInputTool::Wtype => {
-                let spec = CommandSpec::new("wtype", format_wtype_chord_args(chord));
+                let spec = CommandSpec::new("wtype", format_wtype_chord_args(chord)?);
                 self.runner.run(&spec)?.ensure_success(&spec.program)
             }
             LinuxInputTool::Xdotool => {
-                let x_chord = format_xdotool_chord(chord);
+                let x_chord = format_xdotool_chord(chord)?;
                 let spec = CommandSpec::new("xdotool", ["key", "--clearmodifiers", &x_chord]);
                 self.runner.run(&spec)?.ensure_success(&spec.program)
             }
             LinuxInputTool::Ydotool => {
                 let mut args = vec!["key".to_owned()];
-                args.extend(format_ydotool_chord_args(chord));
+                args.extend(format_ydotool_chord_args(chord)?);
                 let spec = CommandSpec::new("ydotool", args);
                 self.runner.run(&spec)?.ensure_success(&spec.program)
             }
@@ -774,25 +775,24 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
         _window_id: Option<&str>,
         text: &str,
     ) -> Result<(), DesktopError> {
+        // Transport typed text strictly via `stdin` across all Linux input backends so user
+        // text/secrets never appear in OS process tables (`argv`) or logs (`CS-54`, `R19`).
         let tool = self
             .toolchain
             .keyboard_tool
             .unwrap_or(self.toolchain.input_tool);
-        match tool {
+        let spec = match tool {
             LinuxInputTool::Wtype => {
-                let spec = CommandSpec::new("wtype", ["--", text]);
-                self.runner.run(&spec)?.ensure_success(&spec.program)
+                CommandSpec::new("wtype", ["-"]).with_stdin(text.as_bytes().to_vec())
             }
-            LinuxInputTool::Ydotool => {
-                let spec = CommandSpec::new("ydotool", ["type", "--file", "-"])
-                    .with_stdin(text.as_bytes().to_vec());
-                self.runner.run(&spec)?.ensure_success(&spec.program)
-            }
+            LinuxInputTool::Ydotool => CommandSpec::new("ydotool", ["type", "--file", "-"])
+                .with_stdin(text.as_bytes().to_vec()),
             LinuxInputTool::Xdotool => {
-                let spec = CommandSpec::new("xdotool", ["type", "--clearmodifiers", "--", text]);
-                self.runner.run(&spec)?.ensure_success(&spec.program)
+                CommandSpec::new("xdotool", ["type", "--clearmodifiers", "--file", "-"])
+                    .with_stdin(text.as_bytes().to_vec())
             }
-        }
+        };
+        self.runner.run(&spec)?.ensure_success(&spec.program)
     }
 
     fn dispatch_paste(&mut self, window_id: Option<&str>, text: &str) -> Result<(), DesktopError> {
@@ -818,7 +818,7 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
 
     fn perform_ax_action(
         &mut self,
-        window_id: &str,
+        _window_id: &str,
         ax_ref: &str,
         action: &str,
         payload: Option<&str>,
@@ -829,43 +829,7 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
                     .to_owned(),
             ));
         };
-        let payload_str = payload.unwrap_or("");
-        let spec = match ax_tool {
-            LinuxAxTool::Busctl => CommandSpec::new(
-                "busctl",
-                [
-                    "--user",
-                    "call",
-                    "org.a11y.atspi.Registry",
-                    "/org/a11y/atspi/accessible/root",
-                    "org.a11y.atspi.Action",
-                    "DoActionByRef",
-                    "ssss",
-                    window_id,
-                    ax_ref,
-                    action,
-                    payload_str,
-                ],
-            ),
-            LinuxAxTool::Gdbus => CommandSpec::new(
-                "gdbus",
-                [
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.a11y.atspi.Registry",
-                    "--object-path",
-                    "/org/a11y/atspi/accessible/root",
-                    "--method",
-                    "org.a11y.atspi.Action.DoActionByRef",
-                    window_id,
-                    ax_ref,
-                    action,
-                    payload_str,
-                ],
-            ),
-        };
-        self.runner.run(&spec)?.ensure_success(&spec.program)
+        perform_atspi_ax_action(&self.runner, ax_tool, ax_ref, action, payload)
     }
 
     fn list_apps(&self) -> Result<Vec<DesktopApp>, DesktopError> {

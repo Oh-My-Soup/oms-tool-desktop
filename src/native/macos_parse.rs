@@ -3,10 +3,7 @@
 use serde::Deserialize;
 
 use crate::{
-    apps::{
-        DesktopApp, MAX_APP_LIST_ENTRIES, MAX_MENU_DEPTH, MAX_MENU_ITEMS, MenuBarItem,
-        MenuBarSnapshot,
-    },
+    apps::{DesktopApp, MAX_APP_LIST_ENTRIES, MenuBarSnapshot},
     coords::DisplayMappedPoint,
     keys::{GestureSpec, KeyName, MouseButton, ParsedKeychord},
     types::{AxBounds, AxNode, AxRole, DesktopError},
@@ -96,7 +93,11 @@ const fn macos_button_constants(button: MouseButton) -> (&'static str, &'static 
     }
 }
 
-pub(super) fn build_macos_keychord_applescript(chord: &ParsedKeychord) -> String {
+/// Build an `AppleScript` `System Events` keychord command using Carbon virtual key codes (`kVK_*`)
+/// and fail closed with [`DesktopError::InvalidKeychord`] on any unmapped key (`CS-34`).
+pub(super) fn build_macos_keychord_applescript(
+    chord: &ParsedKeychord,
+) -> Result<String, DesktopError> {
     let mut mods = Vec::new();
     if chord.modifiers.meta {
         mods.push("command down");
@@ -121,42 +122,83 @@ pub(super) fn build_macos_keychord_applescript(chord: &ParsedKeychord) -> String
         .iter()
         .rev()
         .find(|key| !key.is_modifier())
-        .copied();
+        .copied()
+        .ok_or_else(|| DesktopError::InvalidKeychord {
+            message: format!(
+                "keychord `{}` has no non-modifier primary key for macOS AppleScript",
+                chord.raw
+            ),
+        })?;
+
+    if let Some(code) = macos_virtual_keycode(primary) {
+        return Ok(format!(
+            "tell application \"System Events\" to key code {code}{using_clause}"
+        ));
+    }
+
     match primary {
-        Some(KeyName::Enter) => {
-            format!("tell application \"System Events\" to key code 36{using_clause}")
-        }
-        Some(KeyName::Escape) => {
-            format!("tell application \"System Events\" to key code 53{using_clause}")
-        }
-        Some(KeyName::Tab) => {
-            format!("tell application \"System Events\" to key code 48{using_clause}")
-        }
-        Some(KeyName::Space) => {
-            format!("tell application \"System Events\" to key code 49{using_clause}")
-        }
-        Some(KeyName::Backspace) => {
-            format!("tell application \"System Events\" to key code 51{using_clause}")
-        }
-        Some(KeyName::Delete) => {
-            format!("tell application \"System Events\" to key code 117{using_clause}")
-        }
-        Some(KeyName::Up) => {
-            format!("tell application \"System Events\" to key code 126{using_clause}")
-        }
-        Some(KeyName::Down) => {
-            format!("tell application \"System Events\" to key code 125{using_clause}")
-        }
-        Some(KeyName::Left) => {
-            format!("tell application \"System Events\" to key code 123{using_clause}")
-        }
-        Some(KeyName::Right) => {
-            format!("tell application \"System Events\" to key code 124{using_clause}")
-        }
-        Some(KeyName::Char(ch)) if ch.is_ascii_alphanumeric() => {
-            format!("tell application \"System Events\" to keystroke \"{ch}\"{using_clause}")
-        }
-        _ => format!("tell application \"System Events\" to key code 36{using_clause}"),
+        KeyName::Char(ch) if ch.is_ascii_alphanumeric() => Ok(format!(
+            "tell application \"System Events\" to keystroke \"{ch}\"{using_clause}"
+        )),
+        other => Err(DesktopError::InvalidKeychord {
+            message: format!(
+                "key `{other:?}` in `{}` has no supported macOS virtual key code",
+                chord.raw
+            ),
+        }),
+    }
+}
+
+/// Carbon `HIToolbox` (`Events.h`) virtual key codes (`kVK_*`).
+const fn macos_virtual_keycode(key: KeyName) -> Option<u16> {
+    match key {
+        KeyName::Enter => Some(36),
+        KeyName::Tab => Some(48),
+        KeyName::Space => Some(49),
+        KeyName::Backspace => Some(51),
+        KeyName::Escape => Some(53),
+        KeyName::CapsLock => Some(57),
+        KeyName::Home => Some(115),
+        KeyName::PageUp => Some(116),
+        KeyName::Delete => Some(117),
+        KeyName::End => Some(119),
+        KeyName::PageDown => Some(121),
+        KeyName::Left => Some(123),
+        KeyName::Right => Some(124),
+        KeyName::Down => Some(125),
+        KeyName::Up => Some(126),
+        KeyName::F1 => Some(122),
+        KeyName::F2 => Some(120),
+        KeyName::F3 => Some(99),
+        KeyName::F4 => Some(118),
+        KeyName::F5 => Some(96),
+        KeyName::F6 => Some(97),
+        KeyName::F7 => Some(98),
+        KeyName::F8 => Some(100),
+        KeyName::F9 => Some(101),
+        KeyName::F10 => Some(109),
+        KeyName::F11 => Some(103),
+        KeyName::F12 => Some(111),
+        KeyName::F13 => Some(105),
+        KeyName::F14 => Some(107),
+        KeyName::F15 => Some(113),
+        KeyName::F16 => Some(106),
+        KeyName::F17 => Some(64),
+        KeyName::F18 => Some(79),
+        KeyName::F19 => Some(80),
+        KeyName::F20 => Some(90),
+        KeyName::Char('=') => Some(24),
+        KeyName::Char('-') => Some(27),
+        KeyName::Char(']') => Some(30),
+        KeyName::Char('[') => Some(33),
+        KeyName::Char('\'') => Some(39),
+        KeyName::Char(';') => Some(41),
+        KeyName::Char('\\') => Some(42),
+        KeyName::Char(',') => Some(43),
+        KeyName::Char('/') => Some(44),
+        KeyName::Char('.') => Some(47),
+        KeyName::Char('`') => Some(50),
+        _ => None,
     }
 }
 
@@ -195,7 +237,7 @@ const fn default_true() -> bool {
 
 /// Parse bounded macOS JXA AX JSON output into [`AxNode`] trees, enforcing `max_depth`,
 /// `max_nodes`, and `AXSecureTextField` redaction (`CS-37`, `R19`).
-pub fn parse_macos_ax_json(
+pub(super) fn parse_macos_ax_json(
     stdout: &str,
     max_depth: usize,
     max_nodes: usize,
@@ -301,7 +343,7 @@ fn map_macos_ax_role(role: &str) -> AxRole {
 }
 
 /// Parse `lsappinfo list` stdout into [`DesktopApp`] inventory entries (`CS-37`).
-pub fn parse_lsappinfo_list(stdout: &str) -> Vec<DesktopApp> {
+pub(super) fn parse_lsappinfo_list(stdout: &str) -> Vec<DesktopApp> {
     let mut apps = Vec::new();
     let mut current_name: Option<String> = None;
     let mut current_bundle: Option<String> = None;
@@ -379,39 +421,6 @@ fn extract_quoted_value(raw: &str) -> Option<String> {
 }
 
 /// Parse bounded macOS menu bar JSON into [`MenuBarSnapshot`].
-pub fn parse_macos_menu_bar_json(stdout: &str) -> Result<MenuBarSnapshot, DesktopError> {
-    fn bound_items(
-        items: Vec<MenuBarItem>,
-        depth: usize,
-        remaining: &mut usize,
-        truncated: &mut bool,
-    ) -> Vec<MenuBarItem> {
-        if depth >= MAX_MENU_DEPTH {
-            if !items.is_empty() {
-                *truncated = true;
-            }
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for mut item in items {
-            if *remaining == 0 {
-                *truncated = true;
-                break;
-            }
-            *remaining = remaining.saturating_sub(1);
-            item.children =
-                bound_items(item.children, depth.saturating_add(1), remaining, truncated);
-            out.push(item);
-        }
-        out
-    }
-
-    let mut snapshot: MenuBarSnapshot = serde_json::from_str(stdout.trim()).map_err(|err| {
-        DesktopError::Backend(format!("failed to parse macOS menu bar JSON: {err}"))
-    })?;
-    let mut remaining = MAX_MENU_ITEMS;
-    let mut truncated = snapshot.truncated;
-    snapshot.items = bound_items(snapshot.items, 0, &mut remaining, &mut truncated);
-    snapshot.truncated = truncated;
-    Ok(snapshot)
+pub(super) fn parse_macos_menu_bar_json(stdout: &str) -> Result<MenuBarSnapshot, DesktopError> {
+    MenuBarSnapshot::parse_bounded_json(stdout, "macOS")
 }

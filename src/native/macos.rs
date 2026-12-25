@@ -1,9 +1,12 @@
 //! Zero-`unsafe` macOS native desktop backend (`MacOsNativeDesktopBackend`) bridging confined
 //! macOS host utilities: `screencapture` full/region/window capture, `osascript` (JXA/AppleScript)
-//! input, AX UI tree & OS menu bar inspection, `lsappinfo`/`open -a` app list/launch, and
+//! input over `stdin`, cross-process AX UI tree, actions & OS menu bar inspection,
+//! `lsappinfo`/`open -a` app list/launch, fail-closed `ioreg` secure-input detection, and
 //! `caffeinate` display-awake holds (`#![forbid(unsafe_code)]`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
 
 use crate::{
     apps::{
@@ -21,7 +24,7 @@ use crate::{
         runner::{CommandRunner, CommandSpec, HostCommandRunner, ScopedProcessDisplayAwakeLease},
     },
     png_codec::{crop_display_frame_to_region, decode_png_to_rgba},
-    supervisor::DesktopBackend,
+    supervisor::{DesktopBackend, intersect_window_with_display},
     types::{
         AxNode, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow, DisplaySelector,
         FeatureCaps, FrontApp, ScreenState,
@@ -193,9 +196,27 @@ impl<R: CommandRunner> MacOsNativeDesktopBackend<R> {
     /// Build the JXA `osascript` command inspecting the macOS OS menu bar for a target app/window.
     pub fn build_menu_bar_command(&self, window_id: Option<&str>) -> CommandSpec {
         let script = format!(
-            "ObjC.import('Foundation'); \
+            "function run(argv) {{ \
+             ObjC.import('Foundation'); \
              const se = Application('System Events'); \
-             const proc = se.processes.whose({{ frontmost: true }})()[0]; \
+             const targetWin = argv.length > 0 && argv[0] ? String(argv[0]) : null; \
+             let proc = null; \
+             if (targetWin) {{ \
+               const procs = se.processes(); \
+               for (let p = 0; p < procs.length && !proc; p++) {{ \
+                 const cand = procs[p]; \
+                 let pidStr = ''; try {{ pidStr = String(cand.unixId()); }} catch (e) {{}} \
+                 let wins = []; try {{ wins = cand.windows(); }} catch (e) {{ continue; }} \
+                 for (let w = 0; w < wins.length; w++) {{ \
+                   const win = wins[w]; \
+                   let natId = ''; try {{ natId = String(win.id ? win.id() : ''); }} catch (e) {{}} \
+                   if ((pidStr + '-' + w) === targetWin || (natId && natId === targetWin)) {{ proc = cand; break; }} \
+                 }} \
+               }} \
+               if (!proc) {{ throw new Error('window not found: ' + targetWin); }} \
+             }} else {{ \
+               proc = se.processes.whose({{ frontmost: true }})()[0]; \
+             }} \
              const maxDepth = {MAX_MENU_DEPTH}; const maxItems = {MAX_MENU_ITEMS}; \
              function walk(item, prefix, depth, state) {{ \
                if (depth >= maxDepth || state.count >= maxItems) {{ state.truncated = true; return null; }} \
@@ -217,17 +238,30 @@ impl<R: CommandRunner> MacOsNativeDesktopBackend<R> {
              for (let i = 0; i < bars.length; i++) {{ \
                const node = walk(bars[i], [], 0, state); if (node) items.push(node); \
              }} \
-             JSON.stringify({{ app: proc ? String(proc.name()) : null, window_id: {}, items, truncated: state.truncated }});",
-            serde_json::to_string(&window_id).unwrap_or_else(|_| "null".to_owned())
+             return JSON.stringify({{ app: proc ? String(proc.name()) : null, window_id: targetWin, items, truncated: state.truncated }}); \
+             }}"
         );
-        CommandSpec::new("osascript", ["-l", "JavaScript", "-e", &script])
+        let mut args = vec![
+            "-l".to_owned(),
+            "JavaScript".to_owned(),
+            "-e".to_owned(),
+            script,
+        ];
+        if let Some(wid) = window_id {
+            args.push("--".to_owned());
+            args.push(wid.to_owned());
+        }
+        CommandSpec::new("osascript", args)
     }
 
-    /// Build the JXA `osascript` command querying a bounded AX UI tree for `window_id`.
+    /// Build the JXA `osascript` command querying a bounded AX UI tree for `window_id` across
+    /// all running processes (including unfocused dialogs and `AXSecureTextField` prompts), failing
+    /// closed when `window_id` does not match any window (`CS-34`, `R19`).
     pub fn build_ax_tree_command(&self, window_id: &str) -> CommandSpec {
         let script = format!(
-            "const se = Application('System Events'); \
-             const targetWin = {}; \
+            "function run(argv) {{ \
+             const se = Application('System Events'); \
+             const targetWin = argv.length > 0 ? String(argv[0]) : ''; \
              const maxDepth = {}; const maxNodes = {}; \
              let seq = 1; \
              function walk(el, depth) {{ \
@@ -245,15 +279,27 @@ impl<R: CommandRunner> MacOsNativeDesktopBackend<R> {
                if (depth < maxDepth) {{ try {{ const kids = el.uiElements(); for (let i = 0; i < kids.length; i++) {{ const c = walk(kids[i], depth + 1); if (c) children.push(c); }} }} catch (e) {{}} }} \
                return {{ ax_ref: id, role, subrole, title, value: val, enabled, focused, is_secure: isSecure, children }}; \
              }} \
-             const proc = se.processes.whose({{ frontmost: true }})()[0]; \
-             const wins = proc ? proc.windows() : []; \
-             const chosen = wins.find(w => String(w.id ? w.id() : '') === targetWin) || wins[0]; \
-             JSON.stringify(chosen ? [walk(chosen, 0)] : []);",
-            serde_json::to_string(window_id).unwrap_or_else(|_| "\"\"".to_owned()),
-            self.max_ax_depth,
-            self.max_ax_nodes,
+             const procs = se.processes(); \
+             let chosen = null; \
+             for (let p = 0; p < procs.length && !chosen; p++) {{ \
+               const proc = procs[p]; \
+               let pidStr = ''; try {{ pidStr = String(proc.unixId()); }} catch (e) {{}} \
+               let wins = []; try {{ wins = proc.windows(); }} catch (e) {{ continue; }} \
+               for (let w = 0; w < wins.length; w++) {{ \
+                 const win = wins[w]; \
+                 let natId = ''; try {{ natId = String(win.id ? win.id() : ''); }} catch (e) {{}} \
+                 if ((pidStr + '-' + w) === targetWin || (natId && natId === targetWin)) {{ chosen = win; break; }} \
+               }} \
+             }} \
+             if (!chosen) {{ throw new Error('window not found: ' + targetWin); }} \
+             return JSON.stringify([walk(chosen, 0)]); \
+             }}",
+            self.max_ax_depth, self.max_ax_nodes,
         );
-        CommandSpec::new("osascript", ["-l", "JavaScript", "-e", &script])
+        CommandSpec::new(
+            "osascript",
+            ["-l", "JavaScript", "-e", &script, "--", window_id],
+        )
     }
 }
 
@@ -292,15 +338,22 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
     fn list_windows(&self) -> Result<Vec<DesktopWindow>, DesktopError> {
         let script = "const se = Application('System Events'); \
             const out = []; \
-            const procs = se.applicationProcesses.whose({ backgroundOnly: false })(); \
+            const procs = se.applicationProcesses(); \
             for (let p = 0; p < procs.length; p++) { \
-              const proc = procs[p]; const front = Boolean(proc.frontmost()); \
-              const appName = String(proc.name()); const pid = Number(proc.unixId()); \
-              const wins = proc.windows(); \
+              const proc = procs[p]; let front = false; \
+              try { front = Boolean(proc.frontmost()); } catch (e) {} \
+              let appName = ''; try { appName = String(proc.name()); } catch (e) {} \
+              let pid = 0; try { pid = Number(proc.unixId()); } catch (e) {} \
+              let wins = []; try { wins = proc.windows(); } catch (e) { continue; } \
               for (let w = 0; w < wins.length; w++) { \
-                const win = wins[w]; const pos = win.position(); const sz = win.size(); \
-                out.push({ id: String(pid) + '-' + w, title: String(win.name() || ''), app: appName, \
-                  pid, x: pos[0], y: pos[1], width: sz[0], height: sz[1], focused: front && w === 0 }); \
+                const win = wins[w]; \
+                try { \
+                  const pos = win.position(); const sz = win.size(); \
+                  if (sz[0] > 0 && sz[1] > 0) { \
+                    out.push({ id: String(pid) + '-' + w, title: String(win.name() || ''), app: appName, \
+                      pid, x: pos[0], y: pos[1], width: sz[0], height: sz[1], focused: front && w === 0 }); \
+                  } \
+                } catch (e) {} \
               } \
             } \
             JSON.stringify(out);";
@@ -360,20 +413,25 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
         })
     }
 
+    /// Detect macOS secure keyboard entry via `ioreg`, failing closed (`true`) whenever `ioreg`
+    /// is unavailable, fails/times out, exits non-zero, or returns non-UTF-8/empty output (`CS-34`, `R19`).
     fn secure_input_active(&self) -> bool {
         if self.toolchain.ioreg_path.is_none() {
-            return false;
+            return true;
         }
         let spec = CommandSpec::new("ioreg", ["-r", "-c", "IOHIDSystem", "-d", "1"]);
         let Ok(out) = self.runner.run(&spec) else {
-            return false;
+            return true;
         };
         if out.exit_code != 0 {
-            return false;
+            return true;
         }
         let Ok(text) = out.stdout_utf8() else {
-            return false;
+            return true;
         };
+        if text.trim().is_empty() {
+            return true;
+        }
         text.contains("kCGSSessionSecureInputPID") || text.contains("CGSSessionSecureInputPID")
     }
 
@@ -428,7 +486,6 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
         display_id: Option<&str>,
         region: CaptureRegion,
     ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
-        region.validate()?;
         let displays = self.displays()?;
         let display = match display_id {
             Some(id) => displays
@@ -444,6 +501,7 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
                 .cloned()
                 .ok_or_else(|| DesktopError::Backend("no macOS displays reported".to_owned()))?,
         };
+        region.validate_within_display(&display)?;
         let png = self
             .runner
             .run_capture_file(&|path| self.build_region_capture_command(region, path))?;
@@ -470,8 +528,16 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
             .ok_or_else(|| DesktopError::InvalidCoordinate {
                 message: "no active display matched selector `Active`".to_owned(),
             })?;
+        let clipped = intersect_window_with_display(&window, &display)?;
+        let fully_visible = clipped.x == window.x
+            && clipped.y == window.y
+            && clipped.width == window.width
+            && clipped.height == window.height;
 
-        if !window_id.is_empty() && window_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        if fully_visible
+            && !window_id.is_empty()
+            && window_id.bytes().all(|byte| byte.is_ascii_digit())
+        {
             let png = self
                 .runner
                 .run_capture_file(&|path| self.build_window_capture_command(window_id, path))?;
@@ -479,20 +545,14 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
             return Ok((display, window, frame));
         }
 
-        let region = CaptureRegion {
-            x: window.x,
-            y: window.y,
-            width: window.width,
-            height: window.height,
-        };
         if let Ok(png) = self
             .runner
-            .run_capture_file(&|path| self.build_region_capture_command(region, path))
+            .run_capture_file(&|path| self.build_region_capture_command(clipped, path))
         {
             Ok((display, window, decode_png_to_rgba(&png)?))
         } else {
             let (cap_disp, full_frame) = self.capture_raw_frame(Some(&display.id))?;
-            let cropped = crop_display_frame_to_region(&cap_disp, &full_frame, region)?;
+            let cropped = crop_display_frame_to_region(&cap_disp, &full_frame, clipped)?;
             Ok((cap_disp, window, cropped))
         }
     }
@@ -514,7 +574,7 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
         _window_id: Option<&str>,
         chord: &ParsedKeychord,
     ) -> Result<(), DesktopError> {
-        let script = build_macos_keychord_applescript(chord);
+        let script = build_macos_keychord_applescript(chord)?;
         let spec = CommandSpec::new("osascript", ["-e", &script]);
         self.runner.run(&spec)?.ensure_success(&spec.program)
     }
@@ -524,19 +584,15 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
         _window_id: Option<&str>,
         text: &str,
     ) -> Result<(), DesktopError> {
-        let spec = CommandSpec::new(
-            "osascript",
-            [
-                "-e",
-                "on run argv",
-                "-e",
-                "tell application \"System Events\" to keystroke (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                text,
-            ],
-        );
+        // Transport typed text strictly via `stdin` (never argv) so secrets never appear in OS
+        // process tables or Debug logs (`CS-54`, `R19`).
+        let script = "ObjC.import('Foundation'); \
+             const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile; \
+             const ns = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding); \
+             const text = ns ? ObjC.unwrap(ns) : ''; \
+             if (text.length > 0) { Application('System Events').keystroke(text); }";
+        let spec = CommandSpec::new("osascript", ["-l", "JavaScript", "-e", script])
+            .with_stdin(text.as_bytes().to_vec());
         self.runner.run(&spec)?.ensure_success(&spec.program)
     }
 
@@ -563,27 +619,86 @@ impl<R: CommandRunner> DesktopBackend for MacOsNativeDesktopBackend<R> {
         action: &str,
         payload: Option<&str>,
     ) -> Result<(), DesktopError> {
-        let script = "on run argv\n\
-             tell application \"System Events\"\n\
-               set targetWin to item 1 of argv\n\
-               set targetRef to item 2 of argv\n\
-               set actName to item 3 of argv\n\
-               set actPayload to item 4 of argv\n\
-               return targetWin & \":\" & targetRef & \":\" & actName & \":\" & (count of actPayload)\n\
-             end tell\n\
-             end run";
-        let spec = CommandSpec::new(
-            "osascript",
-            [
-                "-e",
-                script,
-                "--",
-                window_id,
-                ax_ref,
-                action,
-                payload.unwrap_or(""),
-            ],
+        #[derive(Serialize)]
+        struct MacAxActionPayload<'a> {
+            window_id: &'a str,
+            ax_ref: &'a str,
+            action: &'a str,
+            payload: &'a str,
+        }
+        let normalized_action = action.trim();
+        if normalized_action.is_empty() {
+            return Err(DesktopError::Backend(
+                "macOS AX action name must not be empty".to_owned(),
+            ));
+        }
+        let raw_payload = match normalized_action {
+            "set_value" | "type" => payload.ok_or_else(|| {
+                DesktopError::Backend(format!(
+                    "macOS AX action `{normalized_action}` requires a payload"
+                ))
+            })?,
+            _ => payload.unwrap_or(""),
+        };
+        let stdin_bytes = serde_json::to_vec(&MacAxActionPayload {
+            window_id,
+            ax_ref,
+            action: normalized_action,
+            payload: raw_payload,
+        })
+        .map_err(|err| {
+            DesktopError::Backend(format!("failed serializing macOS AX action: {err}"))
+        })?;
+
+        let script = format!(
+            "ObjC.import('Foundation'); \
+             const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile; \
+             const ns = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding); \
+             const req = JSON.parse(ns ? ObjC.unwrap(ns) : '{{}}'); \
+             const se = Application('System Events'); \
+             const maxDepth = {}; const maxNodes = {}; \
+             const procs = se.processes(); \
+             let chosen = null; \
+             for (let p = 0; p < procs.length && !chosen; p++) {{ \
+               const proc = procs[p]; \
+               let pidStr = ''; try {{ pidStr = String(proc.unixId()); }} catch (e) {{}} \
+               let wins = []; try {{ wins = proc.windows(); }} catch (e) {{ continue; }} \
+               for (let w = 0; w < wins.length; w++) {{ \
+                 const win = wins[w]; \
+                 let natId = ''; try {{ natId = String(win.id ? win.id() : ''); }} catch (e) {{}} \
+                 if ((pidStr + '-' + w) === req.window_id || (natId && natId === req.window_id)) {{ chosen = win; break; }} \
+               }} \
+             }} \
+             if (!chosen) {{ throw new Error('window not found: ' + req.window_id); }} \
+             let seq = 1; let found = null; \
+             function findEl(el, depth) {{ \
+               if (found || depth > maxDepth || seq > maxNodes) return; \
+               const id = 'ax-' + (seq++); \
+               if (id === req.ax_ref) {{ found = el; return; }} \
+               if (depth < maxDepth) {{ \
+                 try {{ const kids = el.uiElements(); for (let i = 0; i < kids.length && !found; i++) {{ findEl(kids[i], depth + 1); }} }} catch (e) {{}} \
+               }} \
+             }} \
+             findEl(chosen, 0); \
+             if (!found) {{ throw new Error('AX element not found: ' + req.ax_ref); }} \
+             let subrole = ''; try {{ subrole = String(found.subrole()); }} catch (e) {{}} \
+             if (subrole === 'AXSecureTextField') {{ throw new Error('refusing action on AXSecureTextField'); }} \
+             if (req.action === 'press' || req.action === 'click') {{ \
+               let done = false; \
+               try {{ found.actions.byName('AXPress').perform(); done = true; }} catch (e) {{}} \
+               if (!done) {{ found.click(); }} \
+             }} else if (req.action === 'set_value') {{ \
+               found.value = String(req.payload); \
+             }} else if (req.action === 'type') {{ \
+               found.focused = true; \
+               if (req.payload.length > 0) {{ se.keystroke(String(req.payload)); }} \
+             }} else {{ \
+               found.actions.byName(String(req.action)).perform(); \
+             }}",
+            self.max_ax_depth, self.max_ax_nodes,
         );
+        let spec = CommandSpec::new("osascript", ["-l", "JavaScript", "-e", &script])
+            .with_stdin(stdin_bytes);
         self.runner.run(&spec)?.ensure_success(&spec.program)
     }
 

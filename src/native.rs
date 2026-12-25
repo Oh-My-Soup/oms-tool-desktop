@@ -2,33 +2,34 @@
 //! dispatching to [`LinuxNativeDesktopBackend`], [`MacOsNativeDesktopBackend`], or
 //! [`WindowsNativeDesktopBackend`] with zero `unsafe` code (`#![forbid(unsafe_code)]`).
 
-pub mod linux;
-pub mod linux_parse;
-pub mod macos;
-pub mod macos_parse;
-pub mod runner;
-pub mod windows;
+mod linux;
+mod linux_atspi;
+mod linux_atspi_parse;
+mod linux_parse;
+mod macos;
+mod macos_parse;
+mod mock_runner;
+mod runner;
+mod windows;
+mod windows_parse;
 
 pub use linux::{
     DEFAULT_LINUX_AX_MAX_DEPTH, DEFAULT_LINUX_AX_MAX_NODES, LinuxAxTool, LinuxCaptureTool,
     LinuxDisplayServer, LinuxInputTool, LinuxLaunchTool, LinuxNativeDesktopBackend, LinuxToolChain,
 };
-pub use linux_parse::{
-    parse_atspi_ax_json, parse_wlr_randr_outputs, parse_wmctrl_windows, parse_xrandr_outputs,
-};
 pub use macos::{
     DEFAULT_MACOS_AX_MAX_DEPTH, DEFAULT_MACOS_AX_MAX_NODES, MacOsNativeDesktopBackend,
     MacOsToolChain,
 };
-pub use macos_parse::{parse_lsappinfo_list, parse_macos_ax_json, parse_macos_menu_bar_json};
+pub use mock_runner::MockCommandRunner;
 pub use runner::{
     CommandChildHandle, CommandOutput, CommandRunner, CommandSpec, DEFAULT_COMMAND_TIMEOUT_MS,
-    HostCommandRunner, MAX_COMMAND_STDERR_BYTES, MAX_COMMAND_STDOUT_BYTES, MockCommandRunner,
+    HostCommandRunner, MAX_COMMAND_STDERR_BYTES, MAX_COMMAND_STDOUT_BYTES,
     ScopedProcessDisplayAwakeLease,
 };
 pub use windows::{
     DEFAULT_WINDOWS_UIA_MAX_DEPTH, DEFAULT_WINDOWS_UIA_MAX_NODES, WindowsNativeDesktopBackend,
-    WindowsShellTool, WindowsToolChain, parse_windows_uia_json,
+    WindowsShellTool, WindowsToolChain,
 };
 
 use crate::{

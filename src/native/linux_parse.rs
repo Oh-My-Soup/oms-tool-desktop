@@ -1,5 +1,5 @@
-//! Linux desktop output parsers (`xrandr`, `wlr-randr`, `swaymsg`, `wmctrl`, AT-SPI2 JSON, `ps`)
-//! and input command encoders (`xdotool`, `wtype`, `ydotool`).
+//! Linux desktop output parsers (`xrandr`, `wlr-randr`, `swaymsg`, `wmctrl -lpGx`, `ps`)
+//! and fail-closed input command encoders (`xdotool`, `wtype`, `ydotool`).
 
 use serde::Deserialize;
 
@@ -7,7 +7,7 @@ use crate::{
     apps::{DesktopApp, MAX_APP_LIST_ENTRIES},
     keys::{KeyName, MouseButton, ParsedKeychord},
     native::{linux::LinuxDisplayServer, runner::CommandRunner},
-    types::{AxBounds, AxNode, AxRole, DesktopDisplay, DesktopError, DesktopWindow},
+    types::{AxRole, DesktopDisplay, DesktopError, DesktopWindow},
 };
 
 pub(super) fn select_display_by_id_or_primary(
@@ -110,53 +110,87 @@ pub(super) const fn xdotool_button_num(button: MouseButton) -> &'static str {
     }
 }
 
-pub(super) fn format_xdotool_chord(chord: &ParsedKeychord) -> String {
-    chord
-        .keys
-        .iter()
-        .map(|key| match key {
+fn xkb_keysym_name(key: KeyName) -> Result<String, DesktopError> {
+    match key {
+        KeyName::Enter => Ok("Return".to_owned()),
+        KeyName::Escape => Ok("Escape".to_owned()),
+        KeyName::Tab => Ok("Tab".to_owned()),
+        KeyName::Space => Ok("space".to_owned()),
+        KeyName::Backspace => Ok("BackSpace".to_owned()),
+        KeyName::Delete => Ok("Delete".to_owned()),
+        KeyName::Insert => Ok("Insert".to_owned()),
+        KeyName::Home => Ok("Home".to_owned()),
+        KeyName::End => Ok("End".to_owned()),
+        KeyName::PageUp => Ok("Page_Up".to_owned()),
+        KeyName::PageDown => Ok("Page_Down".to_owned()),
+        KeyName::Up => Ok("Up".to_owned()),
+        KeyName::Down => Ok("Down".to_owned()),
+        KeyName::Left => Ok("Left".to_owned()),
+        KeyName::Right => Ok("Right".to_owned()),
+        KeyName::CapsLock => Ok("Caps_Lock".to_owned()),
+        KeyName::NumLock => Ok("Num_Lock".to_owned()),
+        KeyName::PrintScreen => Ok("Print".to_owned()),
+        KeyName::F1 => Ok("F1".to_owned()),
+        KeyName::F2 => Ok("F2".to_owned()),
+        KeyName::F3 => Ok("F3".to_owned()),
+        KeyName::F4 => Ok("F4".to_owned()),
+        KeyName::F5 => Ok("F5".to_owned()),
+        KeyName::F6 => Ok("F6".to_owned()),
+        KeyName::F7 => Ok("F7".to_owned()),
+        KeyName::F8 => Ok("F8".to_owned()),
+        KeyName::F9 => Ok("F9".to_owned()),
+        KeyName::F10 => Ok("F10".to_owned()),
+        KeyName::F11 => Ok("F11".to_owned()),
+        KeyName::F12 => Ok("F12".to_owned()),
+        KeyName::F13 => Ok("F13".to_owned()),
+        KeyName::F14 => Ok("F14".to_owned()),
+        KeyName::F15 => Ok("F15".to_owned()),
+        KeyName::F16 => Ok("F16".to_owned()),
+        KeyName::F17 => Ok("F17".to_owned()),
+        KeyName::F18 => Ok("F18".to_owned()),
+        KeyName::F19 => Ok("F19".to_owned()),
+        KeyName::F20 => Ok("F20".to_owned()),
+        KeyName::F21 => Ok("F21".to_owned()),
+        KeyName::F22 => Ok("F22".to_owned()),
+        KeyName::F23 => Ok("F23".to_owned()),
+        KeyName::F24 => Ok("F24".to_owned()),
+        KeyName::Char(ch) if ch.is_ascii_alphanumeric() => Ok(ch.to_string()),
+        KeyName::Char('-') => Ok("minus".to_owned()),
+        KeyName::Char('=') => Ok("equal".to_owned()),
+        KeyName::Char(',') => Ok("comma".to_owned()),
+        KeyName::Char('.') => Ok("period".to_owned()),
+        KeyName::Char('/') => Ok("slash".to_owned()),
+        KeyName::Char('\\') => Ok("backslash".to_owned()),
+        KeyName::Char(';') => Ok("semicolon".to_owned()),
+        KeyName::Char('\'') => Ok("apostrophe".to_owned()),
+        KeyName::Char('`') => Ok("grave".to_owned()),
+        KeyName::Char('[') => Ok("bracketleft".to_owned()),
+        KeyName::Char(']') => Ok("bracketright".to_owned()),
+        other => Err(DesktopError::InvalidKeychord {
+            message: format!("unsupported key `{other:?}` for Linux XKB keysym mapping"),
+        }),
+    }
+}
+
+pub(super) fn format_xdotool_chord(chord: &ParsedKeychord) -> Result<String, DesktopError> {
+    let mut tokens = Vec::with_capacity(chord.keys.len());
+    for &key in &chord.keys {
+        let token = match key {
             KeyName::Ctrl => "ctrl".to_owned(),
             KeyName::Alt => "alt".to_owned(),
             KeyName::Shift => "shift".to_owned(),
             KeyName::Meta => "super".to_owned(),
-            KeyName::Enter => "Return".to_owned(),
-            KeyName::Escape => "Escape".to_owned(),
-            KeyName::Tab => "Tab".to_owned(),
-            KeyName::Space => "space".to_owned(),
-            KeyName::Backspace => "BackSpace".to_owned(),
-            KeyName::Delete => "Delete".to_owned(),
-            KeyName::Insert => "Insert".to_owned(),
-            KeyName::Home => "Home".to_owned(),
-            KeyName::End => "End".to_owned(),
-            KeyName::PageUp => "Page_Up".to_owned(),
-            KeyName::PageDown => "Page_Down".to_owned(),
-            KeyName::Up => "Up".to_owned(),
-            KeyName::Down => "Down".to_owned(),
-            KeyName::Left => "Left".to_owned(),
-            KeyName::Right => "Right".to_owned(),
-            KeyName::F1 => "F1".to_owned(),
-            KeyName::F2 => "F2".to_owned(),
-            KeyName::F3 => "F3".to_owned(),
-            KeyName::F4 => "F4".to_owned(),
-            KeyName::F5 => "F5".to_owned(),
-            KeyName::F6 => "F6".to_owned(),
-            KeyName::F7 => "F7".to_owned(),
-            KeyName::F8 => "F8".to_owned(),
-            KeyName::F9 => "F9".to_owned(),
-            KeyName::F10 => "F10".to_owned(),
-            KeyName::F11 => "F11".to_owned(),
-            KeyName::F12 => "F12".to_owned(),
-            KeyName::Char(ch) => ch.to_string(),
-            other => format!("{other:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+            other => xkb_keysym_name(other)?,
+        };
+        tokens.push(token);
+    }
+    Ok(tokens.join("+"))
 }
 
-pub(super) fn format_wtype_chord_args(chord: &ParsedKeychord) -> Vec<String> {
+pub(super) fn format_wtype_chord_args(chord: &ParsedKeychord) -> Result<Vec<String>, DesktopError> {
     let mut args = Vec::new();
     let mut held_mods = Vec::new();
-    for key in &chord.keys {
+    for &key in &chord.keys {
         match key {
             KeyName::Ctrl => {
                 args.push("-M".to_owned());
@@ -178,25 +212,10 @@ pub(super) fn format_wtype_chord_args(chord: &ParsedKeychord) -> Vec<String> {
                 args.push("logo".to_owned());
                 held_mods.push("logo");
             }
-            KeyName::Enter => {
-                args.push("-k".to_owned());
-                args.push("Return".to_owned());
-            }
-            KeyName::Escape => {
-                args.push("-k".to_owned());
-                args.push("Escape".to_owned());
-            }
-            KeyName::Tab => {
-                args.push("-k".to_owned());
-                args.push("Tab".to_owned());
-            }
-            KeyName::Char(ch) => {
-                args.push("-k".to_owned());
-                args.push(ch.to_string());
-            }
             other => {
+                let keysym = xkb_keysym_name(other)?;
                 args.push("-k".to_owned());
-                args.push(format!("{other:?}"));
+                args.push(keysym);
             }
         }
     }
@@ -204,11 +223,16 @@ pub(super) fn format_wtype_chord_args(chord: &ParsedKeychord) -> Vec<String> {
         args.push("-m".to_owned());
         args.push(modifier.to_owned());
     }
-    args
+    Ok(args)
 }
 
-pub(super) fn format_ydotool_chord_args(chord: &ParsedKeychord) -> Vec<String> {
-    let codes: Vec<u16> = chord.keys.iter().map(|key| evdev_keycode(*key)).collect();
+pub(super) fn format_ydotool_chord_args(
+    chord: &ParsedKeychord,
+) -> Result<Vec<String>, DesktopError> {
+    let mut codes = Vec::with_capacity(chord.keys.len());
+    for &key in &chord.keys {
+        codes.push(evdev_keycode(key)?);
+    }
     let mut out = Vec::with_capacity(codes.len().saturating_mul(2));
     for &code in &codes {
         out.push(format!("{code}:1"));
@@ -216,31 +240,117 @@ pub(super) fn format_ydotool_chord_args(chord: &ParsedKeychord) -> Vec<String> {
     for &code in codes.iter().rev() {
         out.push(format!("{code}:0"));
     }
-    out
+    Ok(out)
 }
 
-const fn evdev_keycode(key: KeyName) -> u16 {
-    match key {
-        KeyName::Ctrl => 29,
-        KeyName::Shift => 42,
-        KeyName::Alt => 56,
-        KeyName::Meta => 125,
+/// Map a [`KeyName`] to its Linux `<linux/input-event-codes.h>` evdev keycode, failing closed
+/// on any unmapped key instead of silently falling back to `KEY_ENTER` (`CS-34`).
+fn evdev_keycode(key: KeyName) -> Result<u16, DesktopError> {
+    let code = match key {
         KeyName::Escape => 1,
-        KeyName::Tab => 15,
-        KeyName::Space => 57,
+        KeyName::Char('1') => 2,
+        KeyName::Char('2') => 3,
+        KeyName::Char('3') => 4,
+        KeyName::Char('4') => 5,
+        KeyName::Char('5') => 6,
+        KeyName::Char('6') => 7,
+        KeyName::Char('7') => 8,
+        KeyName::Char('8') => 9,
+        KeyName::Char('9') => 10,
+        KeyName::Char('0') => 11,
+        KeyName::Char('-') => 12,
+        KeyName::Char('=') => 13,
         KeyName::Backspace => 14,
-        KeyName::Delete => 111,
-        KeyName::Char('a') => 30,
-        KeyName::Char('c') => 46,
+        KeyName::Tab => 15,
+        KeyName::Char('q') => 16,
+        KeyName::Char('w') => 17,
+        KeyName::Char('e') => 18,
+        KeyName::Char('r') => 19,
+        KeyName::Char('t') => 20,
+        KeyName::Char('y') => 21,
+        KeyName::Char('u') => 22,
+        KeyName::Char('i') => 23,
+        KeyName::Char('o') => 24,
         KeyName::Char('p') => 25,
-        KeyName::Char('v') => 47,
+        KeyName::Char('[') => 26,
+        KeyName::Char(']') => 27,
+        KeyName::Enter => 28,
+        KeyName::Ctrl => 29,
+        KeyName::Char('a') => 30,
+        KeyName::Char('s') => 31,
+        KeyName::Char('d') => 32,
+        KeyName::Char('f') => 33,
+        KeyName::Char('g') => 34,
+        KeyName::Char('h') => 35,
+        KeyName::Char('j') => 36,
+        KeyName::Char('k') => 37,
+        KeyName::Char('l') => 38,
+        KeyName::Char(';') => 39,
+        KeyName::Char('\'') => 40,
+        KeyName::Char('`') => 41,
+        KeyName::Shift => 42,
+        KeyName::Char('\\') => 43,
+        KeyName::Char('z') => 44,
         KeyName::Char('x') => 45,
-        _ => 28,
-    }
+        KeyName::Char('c') => 46,
+        KeyName::Char('v') => 47,
+        KeyName::Char('b') => 48,
+        KeyName::Char('n') => 49,
+        KeyName::Char('m') => 50,
+        KeyName::Char(',') => 51,
+        KeyName::Char('.') => 52,
+        KeyName::Char('/') => 53,
+        KeyName::Alt => 56,
+        KeyName::Space => 57,
+        KeyName::CapsLock => 58,
+        KeyName::F1 => 59,
+        KeyName::F2 => 60,
+        KeyName::F3 => 61,
+        KeyName::F4 => 62,
+        KeyName::F5 => 63,
+        KeyName::F6 => 64,
+        KeyName::F7 => 65,
+        KeyName::F8 => 66,
+        KeyName::F9 => 67,
+        KeyName::F10 => 68,
+        KeyName::NumLock => 69,
+        KeyName::F11 => 87,
+        KeyName::F12 => 88,
+        KeyName::PrintScreen => 99,
+        KeyName::Home => 102,
+        KeyName::Up => 103,
+        KeyName::PageUp => 104,
+        KeyName::Left => 105,
+        KeyName::Right => 106,
+        KeyName::End => 107,
+        KeyName::Down => 108,
+        KeyName::PageDown => 109,
+        KeyName::Insert => 110,
+        KeyName::Delete => 111,
+        KeyName::Meta => 125,
+        KeyName::F13 => 183,
+        KeyName::F14 => 184,
+        KeyName::F15 => 185,
+        KeyName::F16 => 186,
+        KeyName::F17 => 187,
+        KeyName::F18 => 188,
+        KeyName::F19 => 189,
+        KeyName::F20 => 190,
+        KeyName::F21 => 191,
+        KeyName::F22 => 192,
+        KeyName::F23 => 193,
+        KeyName::F24 => 194,
+        other @ KeyName::Char(_) => {
+            return Err(DesktopError::InvalidKeychord {
+                message: format!("unsupported key `{other:?}` for Linux ydotool evdev keycode"),
+            });
+        }
+    };
+    Ok(code)
 }
 
 /// Parse `xrandr --query` stdout into [`DesktopDisplay`] entries.
-pub fn parse_xrandr_outputs(stdout: &str) -> Vec<DesktopDisplay> {
+pub(super) fn parse_xrandr_outputs(stdout: &str) -> Vec<DesktopDisplay> {
     let mut displays = Vec::new();
     for line in stdout.lines() {
         let mut tokens = line.split_whitespace();
@@ -313,7 +423,7 @@ pub fn parse_xrandr_outputs(stdout: &str) -> Vec<DesktopDisplay> {
     clippy::cast_sign_loss,
     reason = "positive scale and dimensions are clamped to >= 1 and u32 bounds"
 )]
-pub fn parse_wlr_randr_outputs(stdout: &str) -> Vec<DesktopDisplay> {
+pub(super) fn parse_wlr_randr_outputs(stdout: &str) -> Vec<DesktopDisplay> {
     let mut displays = Vec::new();
     let mut current_id: Option<String> = None;
     let mut pixel_w = 0u32;
@@ -544,12 +654,17 @@ pub(super) fn parse_sway_tree_windows(stdout: &str) -> Result<Vec<DesktopWindow>
     Ok(windows)
 }
 
-/// Parse `wmctrl -lpG` lines into [`DesktopWindow`] entries.
-pub fn parse_wmctrl_windows(stdout: &str, active_window_id: Option<u64>) -> Vec<DesktopWindow> {
+/// Parse `wmctrl -lpGx` lines into [`DesktopWindow`] entries.
+///
+/// Columns: `0:win_id 1:desktop 2:pid 3:x 4:y 5:width 6:height 7:WM_CLASS 8:hostname 9..:title`.
+pub(super) fn parse_wmctrl_windows(
+    stdout: &str,
+    active_window_id: Option<u64>,
+) -> Vec<DesktopWindow> {
     let mut windows = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 8 {
+        if parts.len() < 9 {
             continue;
         }
         let Some(&win_id) = parts.first() else {
@@ -568,8 +683,10 @@ pub fn parse_wmctrl_windows(stdout: &str, active_window_id: Option<u64>) -> Vec<
         ) else {
             continue;
         };
-        let title = parts.get(8..).map_or_default(|slice| slice.join(" "));
-        let app = parts.get(7).copied().unwrap_or("x11-app").to_owned();
+        let wm_class = parts.get(7).copied().unwrap_or("N/A");
+        let app = extract_wm_class_app(wm_class);
+        // Column 8 is client machine hostname; title starts at column 9.
+        let title = parts.get(9..).map_or_default(|slice| slice.join(" "));
         let focused = active_window_id.is_some() && parsed_hex == active_window_id;
         windows.push(DesktopWindow {
             id: win_id.to_owned(),
@@ -586,123 +703,32 @@ pub fn parse_wmctrl_windows(stdout: &str, active_window_id: Option<u64>) -> Vec<
     windows
 }
 
-#[derive(Deserialize)]
-struct RawAtSpiNode {
-    #[serde(default)]
-    ax_ref: Option<String>,
-    role: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    value: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default)]
-    focused: bool,
-    #[serde(default)]
-    selected: Option<bool>,
-    #[serde(default)]
-    is_secure: bool,
-    #[serde(default)]
-    bounds: Option<AxBounds>,
-    #[serde(default)]
-    actions: Vec<String>,
-    #[serde(default)]
-    children: Vec<RawAtSpiNode>,
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-/// Parse bounded AT-SPI2 JSON output into [`AxNode`] trees, enforcing `max_depth`, `max_nodes`,
-/// and secure/password field redaction (`CS-37`, `R19`).
-pub fn parse_atspi_ax_json(
-    stdout: &str,
-    max_depth: usize,
-    max_nodes: usize,
-) -> Result<Vec<AxNode>, DesktopError> {
-    fn convert(
-        raw: RawAtSpiNode,
-        depth: usize,
-        max_depth: usize,
-        remaining: &mut usize,
-        next_id: &mut u64,
-    ) -> Option<AxNode> {
-        if depth > max_depth || *remaining == 0 {
-            return None;
-        }
-        *remaining = remaining.saturating_sub(1);
-        let id = *next_id;
-        *next_id = next_id.saturating_add(1);
-        let role = map_atspi_role(&raw.role);
-        let is_secure = raw.is_secure || role.is_password();
-        let safe_value = if is_secure { None } else { raw.value };
-
-        let mut children = Vec::new();
-        if depth < max_depth {
-            for child in raw.children {
-                if let Some(converted) = convert(
-                    child,
-                    depth.saturating_add(1),
-                    max_depth,
-                    remaining,
-                    next_id,
-                ) {
-                    children.push(converted);
-                }
-            }
-        }
-
-        Some(AxNode {
-            ax_ref: raw.ax_ref.unwrap_or_else(|| format!("atspi-{id}")),
-            role,
-            native_role: raw.role,
-            title: raw.title,
-            value: safe_value,
-            description: raw.description,
-            enabled: raw.enabled,
-            focused: raw.focused,
-            selected: raw.selected,
-            is_secure,
-            bounds: raw.bounds,
-            actions: raw.actions,
-            children,
-        })
+fn extract_wm_class_app(wm_class: &str) -> String {
+    let trimmed = wm_class.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+        return "x11-app".to_owned();
     }
-
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let parsed: Vec<RawAtSpiNode> = serde_json::from_str(trimmed).map_err(|err| {
-        DesktopError::Backend(format!("failed to parse Linux AT-SPI2 AX JSON: {err}"))
-    })?;
-    let mut remaining = max_nodes;
-    let mut next_id = 1u64;
-    let mut roots = Vec::new();
-    for raw in parsed {
-        if let Some(node) = convert(raw, 0, max_depth, &mut remaining, &mut next_id) {
-            roots.push(node);
+    if let Some((_, class_name)) = trimmed.split_once('.') {
+        if !class_name.is_empty() {
+            return class_name.to_owned();
         }
     }
-    Ok(roots)
+    trimmed.to_owned()
 }
 
-fn map_atspi_role(role: &str) -> AxRole {
-    match role.trim().to_ascii_lowercase().as_str() {
+pub(super) fn map_atspi_role(role: &str) -> AxRole {
+    let normalized = role.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+    match normalized.as_str() {
         "frame" | "window" => AxRole::Window,
         "dialog" => AxRole::Dialog,
-        "modal-dialog" | "modal_dialog" => AxRole::ModalDialog,
+        "modal-dialog" => AxRole::ModalDialog,
         "alert" => AxRole::Alert,
         "push-button" | "button" => AxRole::Button,
         "check-box" | "checkbox" => AxRole::CheckBox,
         "radio-button" | "radio" => AxRole::RadioButton,
-        "entry" | "text" | "textfield" => AxRole::TextField,
-        "terminal" | "textarea" => AxRole::TextArea,
-        "password-text" | "password_text" => AxRole::PasswordText,
+        "entry" | "text" | "textfield" | "text-field" => AxRole::TextField,
+        "terminal" | "textarea" | "text-area" => AxRole::TextArea,
+        "password-text" => AxRole::PasswordText,
         "label" | "static" => AxRole::StaticText,
         "heading" => AxRole::Heading,
         "link" => AxRole::Link,

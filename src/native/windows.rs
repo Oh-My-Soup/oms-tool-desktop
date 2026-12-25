@@ -1,30 +1,36 @@
 //! Zero-`unsafe` Windows native desktop backend (`WindowsNativeDesktopBackend`) bridging confined
 //! PowerShell (`pwsh`/`powershell`) host utilities: `System.Drawing.Graphics.CopyFromScreen`
-//! full/region capture, `System.Windows.Automation` UIA bounded tree & menu bar inspection,
-//! `SendInput`/`SendKeys` input, `Get-Process`/`Start-Process` app list/launch, and
+//! full/region capture, `System.Windows.Automation` UIA bounded tree, actions & menu bar
+//! inspection, Win32 foreground/window bounds & secure-desktop detection, `SendInput`/`SendKeys`
+//! input over `stdin`, `Get-Process`/`Start-Process` app list/launch, and
 //! `SetThreadExecutionState` display-awake holds (`#![forbid(unsafe_code)]`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     apps::{
         CaptureRegion, DesktopApp, LaunchAppRequest, LaunchedApp, MAX_APP_LIST_ENTRIES,
-        MAX_MENU_DEPTH, MAX_MENU_ITEMS, MenuBarItem, MenuBarSnapshot,
+        MAX_MENU_DEPTH, MAX_MENU_ITEMS, MenuBarSnapshot,
     },
     coords::DisplayMappedPoint,
     display_awake::{DisplayAwakeConfig, DisplayAwakeHold},
-    keys::{GestureSpec, KeyName, MouseButton, ParsedKeychord},
-    native::runner::{
-        CommandRunner, CommandSpec, HostCommandRunner, ScopedProcessDisplayAwakeLease,
+    keys::{GestureSpec, ParsedKeychord},
+    native::{
+        runner::{CommandRunner, CommandSpec, HostCommandRunner, ScopedProcessDisplayAwakeLease},
+        windows_parse::{
+            PS_READ_STDIN_UTF8, build_windows_gesture_ps, decode_base64_png_stdout,
+            escape_sendkeys_literal, format_windows_sendkeys_chord, parse_ps_array_or_single,
+            parse_windows_menu_bar_json, parse_windows_secure_input_probe, parse_windows_uia_json,
+            ps_utf8_from_base64_expr,
+        },
     },
     png_codec::decode_png_to_rgba,
     supervisor::DesktopBackend,
     types::{
-        AxBounds, AxNode, AxRole, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow,
-        FeatureCaps, FrontApp, ScreenState,
+        AxNode, CapturedFrame, DesktopDisplay, DesktopError, DesktopWindow, FeatureCaps, FrontApp,
+        ScreenState,
     },
 };
 
@@ -153,8 +159,11 @@ impl<R: CommandRunner> WindowsNativeDesktopBackend<R> {
     }
 
     /// Build the PowerShell `System.Windows.Automation` bounded UIA tree command for `window_id`.
+    ///
+    /// Transports `window_id` via Base64 decoding (immune to ASCII and Unicode quote injection)
+    /// and fails closed with exit status 1 when no top-level window matches `window_id`.
     pub fn build_uia_tree_command(&self, window_id: &str) -> CommandSpec {
-        let escaped_win = escape_ps_single_quoted(window_id);
+        let target_expr = ps_utf8_from_base64_expr(window_id);
         let script = format!(
             "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; \
              $maxDepth = {}; $maxNodes = {}; $script:seq = 1; \
@@ -176,43 +185,52 @@ impl<R: CommandRunner> WindowsNativeDesktopBackend<R> {
                  value = $null; enabled = [bool]$cur.IsEnabled; focused = [bool]$cur.HasKeyboardFocus; \
                  is_secure = $isPwd; children = $kids }} \
              }} \
-             $target = '{escaped_win}'; \
+             $target = {target_expr}; \
              $root = [System.Windows.Automation.AutomationElement]::RootElement; \
              $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition); \
              $chosen = $null; \
              foreach ($w in $wins) {{ if ([string]$w.Current.NativeWindowHandle -eq $target) {{ $chosen = $w; break }} }} \
-             if ($null -eq $chosen -and $wins.Count -gt 0) {{ $chosen = $wins[0] }} \
-             if ($null -eq $chosen) {{ '[]' }} else {{ ConvertTo-Json -Depth 16 -Compress @(Walk-Uia $chosen 0) }}",
+             if ($null -eq $chosen) {{ [Console]::Error.WriteLine('window not found'); exit 1 }} \
+             ConvertTo-Json -Depth 16 -Compress @(Walk-Uia $chosen 0)",
             self.max_ax_depth, self.max_ax_nodes
         );
         self.build_powershell_command(&script)
     }
 
     /// Build the PowerShell `Start-Process` command for launching an allowlisted Windows app.
+    ///
+    /// Transports `request.app` and `request.args` as UTF-8 JSON via `stdin` (zero PowerShell
+    /// quote interpolation and zero argv exposure).
     pub fn build_launch_app_command(
         &self,
         request: &LaunchAppRequest,
     ) -> Result<CommandSpec, DesktopError> {
+        #[derive(Serialize)]
+        struct LaunchPayload<'a> {
+            app: &'a str,
+            args: &'a [String],
+        }
         request.validate()?;
-        let escaped_app = escape_ps_single_quoted(&request.app);
-        let script = if request.args.is_empty() {
-            format!(
-                "$proc = Start-Process -FilePath '{escaped_app}' -PassThru; \
-                 ConvertTo-Json -Compress @{{ pid = $proc.Id }}"
-            )
-        } else {
-            let arg_literals = request
-                .args
-                .iter()
-                .map(|arg| format!("'{}'", escape_ps_single_quoted(arg)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "$proc = Start-Process -FilePath '{escaped_app}' -ArgumentList @({arg_literals}) -PassThru; \
-                 ConvertTo-Json -Compress @{{ pid = $proc.Id }}"
-            )
-        };
-        Ok(self.build_powershell_command(&script))
+        let payload = serde_json::to_vec(&LaunchPayload {
+            app: &request.app,
+            args: &request.args,
+        })
+        .map_err(|err| {
+            DesktopError::Backend(format!("failed serializing launch request: {err}"))
+        })?;
+        let script = format!(
+            "$req = {PS_READ_STDIN_UTF8} | ConvertFrom-Json; \
+             $app = [string]$req.app; \
+             $argList = @(); \
+             if ($null -ne $req.args) {{ foreach ($a in $req.args) {{ $argList += [string]$a }} }} \
+             if ($argList.Count -eq 0) {{ \
+               $proc = Start-Process -FilePath $app -PassThru \
+             }} else {{ \
+               $proc = Start-Process -FilePath $app -ArgumentList $argList -PassThru \
+             }} \
+             ConvertTo-Json -Compress @{{ pid = $proc.Id }}"
+        );
+        Ok(self.build_powershell_command(&script).with_stdin(payload))
     }
 
     /// Build the scoped PowerShell `SetThreadExecutionState` [`CommandSpec`] for [`DisplayAwakeHold`].
@@ -234,15 +252,27 @@ impl<R: CommandRunner> WindowsNativeDesktopBackend<R> {
     }
 
     /// Build the PowerShell `System.Windows.Automation` menu bar inspection command.
+    ///
+    /// Transports `window_id` via Base64 decoding (zero quote interpolation).
     pub fn build_menu_bar_command(&self, window_id: Option<&str>) -> CommandSpec {
-        let escaped_win = window_id.map_or_default(escape_ps_single_quoted);
+        let target_expr = match window_id {
+            Some(wid) => ps_utf8_from_base64_expr(wid),
+            None => "$null".to_owned(),
+        };
         let script = format!(
             "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; \
-             $target = '{escaped_win}'; \
+             $target = {target_expr}; \
              $maxDepth = {MAX_MENU_DEPTH}; $maxItems = {MAX_MENU_ITEMS}; \
              $root = [System.Windows.Automation.AutomationElement]::RootElement; \
+             $scopeRoot = $root; \
+             if ($null -ne $target -and $target -ne '') {{ \
+               $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition); \
+               $scopeRoot = $null; \
+               foreach ($w in $wins) {{ if ([string]$w.Current.NativeWindowHandle -eq $target) {{ $scopeRoot = $w; break }} }} \
+               if ($null -eq $scopeRoot) {{ [Console]::Error.WriteLine('window not found'); exit 1 }} \
+             }} \
              $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuBar); \
-             $bars = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); \
+             $bars = $scopeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); \
              $items = @(); \
              foreach ($bar in $bars) {{ \
                $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; \
@@ -254,9 +284,27 @@ impl<R: CommandRunner> WindowsNativeDesktopBackend<R> {
                }} \
                break \
              }} \
-             ConvertTo-Json -Depth 10 -Compress @{{ app = $null; window_id = if ($target) {{ $target }} else {{ $null }}; items = $items; truncated = $false }}"
+             ConvertTo-Json -Depth 10 -Compress @{{ app = $null; window_id = $target; items = $items; truncated = $false }}"
         );
         self.build_powershell_command(&script)
+    }
+
+    fn select_display(&self, display_id: Option<&str>) -> Result<DesktopDisplay, DesktopError> {
+        let displays = self.displays()?;
+        match display_id {
+            Some(id) => displays
+                .into_iter()
+                .find(|disp| disp.id == id)
+                .ok_or_else(|| DesktopError::InvalidCoordinate {
+                    message: format!("Windows display `{id}` not found"),
+                }),
+            None => displays
+                .iter()
+                .find(|disp| disp.is_primary)
+                .or_else(|| displays.first())
+                .cloned()
+                .ok_or_else(|| DesktopError::Backend("no Windows displays reported".to_owned())),
+        }
     }
 }
 
@@ -287,10 +335,41 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
     }
 
     fn list_windows(&self) -> Result<Vec<DesktopWindow>, DesktopError> {
-        let script = "Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { \
-            @{ id = [string]$_.MainWindowHandle; title = $_.MainWindowTitle; app = $_.ProcessName; \
-               pid = [int]$_.Id; x = 0; y = 0; width = 1280; height = 720; focused = $false } \
-            } | ConvertTo-Json -Compress";
+        let script = "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; \
+            Add-Type -Name NativeWin -Namespace OmsDesktop -MemberDefinition \
+            '[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; } \
+             [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); \
+             [DllImport(\"user32.dll\")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags); \
+             [DllImport(\"user32.dll\")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);'; \
+            $fg = [OmsDesktop.NativeWin]::GetForegroundWindow(); \
+            $fgRoot = if ($fg -ne [IntPtr]::Zero) { [OmsDesktop.NativeWin]::GetAncestor($fg, 2) } else { [IntPtr]::Zero }; \
+            if ($fgRoot -eq [IntPtr]::Zero) { $fgRoot = $fg } \
+            $root = [System.Windows.Automation.AutomationElement]::RootElement; \
+            $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition); \
+            $out = @(); \
+            foreach ($w in $wins) { \
+              $cur = $w.Current; \
+              $hwnd = [int64]$cur.NativeWindowHandle; \
+              if ($hwnd -eq 0) { continue } \
+              $rect = New-Object OmsDesktop.NativeWin+RECT; \
+              $hasRect = [OmsDesktop.NativeWin]::GetWindowRect([IntPtr]$hwnd, [ref]$rect); \
+              if ($hasRect -and ($rect.Right -gt $rect.Left) -and ($rect.Bottom -gt $rect.Top)) { \
+                $wx = [int]$rect.Left; $wy = [int]$rect.Top; \
+                $ww = [int]($rect.Right - $rect.Left); $wh = [int]($rect.Bottom - $rect.Top) \
+              } else { \
+                $br = $cur.BoundingRectangle; \
+                if ($br.IsEmpty -or $br.Width -le 0 -or $br.Height -le 0) { continue } \
+                $wx = [int][Math]::Round($br.X); $wy = [int][Math]::Round($br.Y); \
+                $ww = [int][Math]::Max(1, [Math]::Round($br.Width)); $wh = [int][Math]::Max(1, [Math]::Round($br.Height)) \
+              } \
+              $pidVal = [int]$cur.ProcessId; \
+              $proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue; \
+              $appName = if ($null -ne $proc) { $proc.ProcessName } else { 'unknown' }; \
+              $isFocused = ($fg -ne [IntPtr]::Zero -and ($hwnd -eq $fg.ToInt64() -or $hwnd -eq $fgRoot.ToInt64())) -or [bool]$cur.HasKeyboardFocus; \
+              $out += @{ id = [string]$hwnd; title = [string]$cur.Name; app = $appName; \
+                pid = $pidVal; x = $wx; y = $wy; width = $ww; height = $wh; focused = [bool]$isFocused } \
+            } \
+            ConvertTo-Json -Compress @($out)";
         let spec = self.build_powershell_command(script);
         let out = self.runner.run(&spec)?;
         out.ensure_success(&spec.program)?;
@@ -300,20 +379,20 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
     fn front_app(&self) -> Result<Option<FrontApp>, DesktopError> {
         let windows = self.list_windows()?;
         Ok(windows
-            .iter()
+            .into_iter()
             .find(|win| win.focused)
-            .or_else(|| windows.first())
             .map(|win| FrontApp {
-                app: win.app.clone(),
+                app: win.app,
                 pid: win.pid,
-                window_id: Some(win.id.clone()),
-                title: Some(win.title.clone()),
+                window_id: Some(win.id),
+                title: Some(win.title),
             }))
     }
 
     fn feature_caps(&self) -> Result<FeatureCaps, DesktopError> {
         let displays = self.displays().unwrap_or_default();
         let primary_scale = displays.first().map_or(1.0, |disp| disp.scale);
+        let secure_active = self.secure_input_active();
         Ok(FeatureCaps {
             backend: "windows-native".to_owned(),
             display_server: Some("win32-uia".to_owned()),
@@ -326,14 +405,14 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
             overlay: false,
             raw_window_feed: true,
             raw_display_feed: true,
-            gestures: true,
+            gestures: !secure_active,
             ax_delta: true,
             rich_paste: true,
             paste_formats: vec!["text/plain".to_owned()],
             viewer: false,
             system_audio: false,
             agent_cursor: false,
-            secure_input: false,
+            secure_input: secure_active,
             secure_input_app: None,
             display_count: u32::try_from(displays.len()).unwrap_or(1),
             dpi_scale: primary_scale,
@@ -342,7 +421,31 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
     }
 
     fn secure_input_active(&self) -> bool {
-        false
+        let script = "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; \
+            Add-Type -Name NativeDesktopSec -Namespace OmsDesktop -MemberDefinition \
+            '[DllImport(\"user32.dll\", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess); \
+             [DllImport(\"user32.dll\", SetLastError = true)] public static extern bool CloseDesktop(IntPtr hDesktop);'; \
+            $secure = $false; \
+            $desk = [OmsDesktop.NativeDesktopSec]::OpenInputDesktop(0, $false, 0x0001); \
+            if ($desk -eq [IntPtr]::Zero) { $secure = $true } else { [OmsDesktop.NativeDesktopSec]::CloseDesktop($desk) | Out-Null } \
+            if (-not $secure) { \
+              try { \
+                $el = [System.Windows.Automation.AutomationElement]::FocusedElement; \
+                if ($null -ne $el -and [bool]$el.Current.IsPassword) { $secure = $true } \
+              } catch { $secure = $true } \
+            } \
+            ConvertTo-Json -Compress @{ secure = [bool]$secure }";
+        let spec = self.build_powershell_command(script);
+        let Ok(out) = self.runner.run(&spec) else {
+            return true;
+        };
+        if out.exit_code != 0 {
+            return true;
+        }
+        let Ok(text) = out.stdout_utf8() else {
+            return true;
+        };
+        parse_windows_secure_input_probe(&text)
     }
 
     fn ax_tree(&self, window_id: &str) -> Result<Vec<AxNode>, DesktopError> {
@@ -356,21 +459,7 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
         &self,
         display_id: Option<&str>,
     ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
-        let displays = self.displays()?;
-        let display = match display_id {
-            Some(id) => displays
-                .into_iter()
-                .find(|disp| disp.id == id)
-                .ok_or_else(|| DesktopError::InvalidCoordinate {
-                    message: format!("Windows display `{id}` not found"),
-                })?,
-            None => displays
-                .iter()
-                .find(|disp| disp.is_primary)
-                .or_else(|| displays.first())
-                .cloned()
-                .ok_or_else(|| DesktopError::Backend("no Windows displays reported".to_owned()))?,
-        };
+        let display = self.select_display(display_id)?;
         let region = CaptureRegion {
             x: display.x,
             y: display.y,
@@ -390,22 +479,8 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
         display_id: Option<&str>,
         region: CaptureRegion,
     ) -> Result<(DesktopDisplay, CapturedFrame), DesktopError> {
-        region.validate()?;
-        let displays = self.displays()?;
-        let display = match display_id {
-            Some(id) => displays
-                .into_iter()
-                .find(|disp| disp.id == id)
-                .ok_or_else(|| DesktopError::InvalidCoordinate {
-                    message: format!("Windows display `{id}` not found"),
-                })?,
-            None => displays
-                .iter()
-                .find(|disp| disp.is_primary)
-                .or_else(|| displays.first())
-                .cloned()
-                .ok_or_else(|| DesktopError::Backend("no Windows displays reported".to_owned()))?,
-        };
+        let display = self.select_display(display_id)?;
+        region.validate_within_display(&display)?;
         let spec = self.build_copy_from_screen_command(region);
         let out = self.runner.run(&spec)?;
         out.ensure_success(&spec.program)?;
@@ -431,11 +506,12 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
         _window_id: Option<&str>,
         chord: &ParsedKeychord,
     ) -> Result<(), DesktopError> {
-        let send_keys = format_windows_sendkeys_chord(chord);
-        let escaped = escape_ps_single_quoted(&send_keys);
+        let send_keys = format_windows_sendkeys_chord(chord)?;
+        let keys_expr = ps_utf8_from_base64_expr(&send_keys);
         let script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; \
-             [System.Windows.Forms.SendKeys]::SendWait('{escaped}')"
+             $keys = {keys_expr}; \
+             [System.Windows.Forms.SendKeys]::SendWait($keys)"
         );
         let spec = self.build_powershell_command(&script);
         self.runner.run(&spec)?.ensure_success(&spec.program)
@@ -447,23 +523,27 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
         text: &str,
     ) -> Result<(), DesktopError> {
         let escaped_keys = escape_sendkeys_literal(text);
-        let escaped_ps = escape_ps_single_quoted(&escaped_keys);
         let script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; \
-             [System.Windows.Forms.SendKeys]::SendWait('{escaped_ps}')"
+             $keys = {PS_READ_STDIN_UTF8}; \
+             if ($keys.Length -gt 0) {{ [System.Windows.Forms.SendKeys]::SendWait($keys) }}"
         );
-        let spec = self.build_powershell_command(&script);
+        let spec = self
+            .build_powershell_command(&script)
+            .with_stdin(escaped_keys.into_bytes());
         self.runner.run(&spec)?.ensure_success(&spec.program)
     }
 
     fn dispatch_paste(&mut self, _window_id: Option<&str>, text: &str) -> Result<(), DesktopError> {
-        let escaped_ps = escape_ps_single_quoted(text);
         let script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; \
-             Set-Clipboard -Value '{escaped_ps}'; \
+             $clip = {PS_READ_STDIN_UTF8}; \
+             Set-Clipboard -Value $clip; \
              [System.Windows.Forms.SendKeys]::SendWait('^v')"
         );
-        let spec = self.build_powershell_command(&script);
+        let spec = self
+            .build_powershell_command(&script)
+            .with_stdin(text.as_bytes().to_vec());
         self.runner.run(&spec)?.ensure_success(&spec.program)
     }
 
@@ -474,17 +554,86 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
         action: &str,
         payload: Option<&str>,
     ) -> Result<(), DesktopError> {
-        let escaped_win = escape_ps_single_quoted(window_id);
-        let escaped_ref = escape_ps_single_quoted(ax_ref);
-        let escaped_act = escape_ps_single_quoted(action);
-        let escaped_payload = escape_ps_single_quoted(payload.unwrap_or(""));
+        #[derive(Serialize)]
+        struct UiaActionPayload<'a> {
+            window_id: &'a str,
+            ax_ref: &'a str,
+            action: &'a str,
+            payload: &'a str,
+            send_keys_payload: String,
+        }
+        let normalized_action = action.trim();
+        if !matches!(normalized_action, "press" | "click" | "set_value" | "type") {
+            return Err(DesktopError::Backend(format!(
+                "unsupported Windows UIA action `{action}`"
+            )));
+        }
+        let raw_payload = match normalized_action {
+            "set_value" | "type" => payload.ok_or_else(|| {
+                DesktopError::Backend(format!(
+                    "Windows UIA action `{normalized_action}` requires a payload"
+                ))
+            })?,
+            _ => payload.unwrap_or(""),
+        };
+        let stdin_bytes = serde_json::to_vec(&UiaActionPayload {
+            window_id,
+            ax_ref,
+            action: normalized_action,
+            payload: raw_payload,
+            send_keys_payload: escape_sendkeys_literal(raw_payload),
+        })
+        .map_err(|err| DesktopError::Backend(format!("failed serializing UIA action: {err}")))?;
+
         let script = format!(
-            "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; \
-             $targetWin = '{escaped_win}'; $targetRef = '{escaped_ref}'; \
-             $action = '{escaped_act}'; $payload = '{escaped_payload}'; \
-             Write-Output \"$targetWin:$targetRef:$action:$($payload.Length)\""
+            "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms; \
+             $req = {PS_READ_STDIN_UTF8} | ConvertFrom-Json; \
+             $maxDepth = {}; $maxNodes = {}; $script:seq = 1; $script:found = $null; \
+             function Find-Uia($el, $depth, $wanted) {{ \
+               if ($null -ne $script:found -or $depth -gt $maxDepth -or $script:seq -gt $maxNodes) {{ return }} \
+               $id = 'uia-' + ($script:seq++); \
+               if ($id -eq $wanted) {{ $script:found = $el; return }} \
+               if ($depth -lt $maxDepth) {{ \
+                 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; \
+                 $child = $walker.GetFirstChild($el); \
+                 while ($null -ne $child -and $script:seq -le $maxNodes -and $null -eq $script:found) {{ \
+                   Find-Uia $child ($depth + 1) $wanted; \
+                   $child = $walker.GetNextSibling($child); \
+                 }} \
+               }} \
+             }} \
+             $root = [System.Windows.Automation.AutomationElement]::RootElement; \
+             $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition); \
+             $chosen = $null; \
+             foreach ($w in $wins) {{ if ([string]$w.Current.NativeWindowHandle -eq [string]$req.window_id) {{ $chosen = $w; break }} }} \
+             if ($null -eq $chosen) {{ [Console]::Error.WriteLine('window not found'); exit 1 }} \
+             Find-Uia $chosen 0 ([string]$req.ax_ref); \
+             if ($null -eq $script:found) {{ [Console]::Error.WriteLine('UIA element not found'); exit 1 }} \
+             if ([bool]$script:found.Current.IsPassword) {{ [Console]::Error.WriteLine('refusing action on password field'); exit 1 }} \
+             $pat = $null; \
+             switch ([string]$req.action) {{ \
+               {{ $_ -eq 'press' -or $_ -eq 'click' }} {{ \
+                 if ($script:found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {{ $pat.Invoke() }} \
+                 elseif ($script:found.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) {{ $pat.Toggle() }} \
+                 elseif ($script:found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {{ $pat.Select() }} \
+                 else {{ [Console]::Error.WriteLine('UIA element supports no Invoke/Toggle/SelectionItem pattern'); exit 1 }} \
+               }} \
+               'set_value' {{ \
+                 if ($script:found.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {{ $pat.SetValue([string]$req.payload) }} \
+                 else {{ [Console]::Error.WriteLine('UIA element does not support ValuePattern'); exit 1 }} \
+               }} \
+               'type' {{ \
+                 $script:found.SetFocus(); \
+                 $keys = [string]$req.send_keys_payload; \
+                 if ($keys.Length -gt 0) {{ [System.Windows.Forms.SendKeys]::SendWait($keys) }} \
+               }} \
+               default {{ [Console]::Error.WriteLine('unsupported UIA action'); exit 1 }} \
+             }}",
+            self.max_ax_depth, self.max_ax_nodes
         );
-        let spec = self.build_powershell_command(&script);
+        let spec = self
+            .build_powershell_command(&script)
+            .with_stdin(stdin_bytes);
         self.runner.run(&spec)?.ensure_success(&spec.program)
     }
 
@@ -542,354 +691,4 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
             Box::new(ScopedProcessDisplayAwakeLease::new(child)),
         ))
     }
-}
-
-fn escape_ps_single_quoted(raw: &str) -> String {
-    raw.replace('\'', "''")
-}
-
-fn escape_sendkeys_literal(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '+' | '^' | '%' | '~' | '(' | ')' | '{' | '}' | '[' | ']' => {
-                out.push('{');
-                out.push(ch);
-                out.push('}');
-            }
-            '\n' => out.push_str("{ENTER}"),
-            '\t' => out.push_str("{TAB}"),
-            '\r' => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn format_windows_sendkeys_chord(chord: &ParsedKeychord) -> String {
-    let mut out = String::new();
-    if chord.modifiers.ctrl {
-        out.push('^');
-    }
-    if chord.modifiers.alt {
-        out.push('%');
-    }
-    if chord.modifiers.shift {
-        out.push('+');
-    }
-    let primary = chord
-        .keys
-        .iter()
-        .rev()
-        .find(|key| !key.is_modifier())
-        .copied();
-    match primary {
-        Some(KeyName::Enter) => out.push_str("{ENTER}"),
-        Some(KeyName::Escape) => out.push_str("{ESC}"),
-        Some(KeyName::Tab) => out.push_str("{TAB}"),
-        Some(KeyName::Backspace) => out.push_str("{BS}"),
-        Some(KeyName::Delete) => out.push_str("{DEL}"),
-        Some(KeyName::Home) => out.push_str("{HOME}"),
-        Some(KeyName::End) => out.push_str("{END}"),
-        Some(KeyName::PageUp) => out.push_str("{PGUP}"),
-        Some(KeyName::PageDown) => out.push_str("{PGDN}"),
-        Some(KeyName::Up) => out.push_str("{UP}"),
-        Some(KeyName::Down) => out.push_str("{DOWN}"),
-        Some(KeyName::Left) => out.push_str("{LEFT}"),
-        Some(KeyName::Right) => out.push_str("{RIGHT}"),
-        Some(KeyName::Space) => out.push(' '),
-        Some(KeyName::F1) => out.push_str("{F1}"),
-        Some(KeyName::F2) => out.push_str("{F2}"),
-        Some(KeyName::F3) => out.push_str("{F3}"),
-        Some(KeyName::F4) => out.push_str("{F4}"),
-        Some(KeyName::F5) => out.push_str("{F5}"),
-        Some(KeyName::F6) => out.push_str("{F6}"),
-        Some(KeyName::F7) => out.push_str("{F7}"),
-        Some(KeyName::F8) => out.push_str("{F8}"),
-        Some(KeyName::F9) => out.push_str("{F9}"),
-        Some(KeyName::F10) => out.push_str("{F10}"),
-        Some(KeyName::F11) => out.push_str("{F11}"),
-        Some(KeyName::F12) => out.push_str("{F12}"),
-        Some(KeyName::Char(ch)) => out.push(ch),
-        _ => {}
-    }
-    out
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "screen coordinates fit within i32"
-)]
-fn build_windows_gesture_ps(
-    gesture: &GestureSpec,
-    mapped_start: DisplayMappedPoint,
-    mapped_end: Option<DisplayMappedPoint>,
-) -> String {
-    let sx = mapped_start.native_pixel_x.round() as i32;
-    let sy = mapped_start.native_pixel_y.round() as i32;
-    let preamble = "Add-Type -AssemblyName System.Windows.Forms; \
-        Add-Type -Name NativeMouse -Namespace OmsDesktop -MemberDefinition \
-        '[DllImport(\"user32.dll\")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);';";
-    match gesture {
-        GestureSpec::Move { .. } => {
-            format!(
-                "{preamble} [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({sx}, {sy})"
-            )
-        }
-        GestureSpec::Click { button, .. } => {
-            let (down, up) = win32_button_flags(*button);
-            format!(
-                "{preamble} [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({sx}, {sy}); \
-                 [OmsDesktop.NativeMouse]::mouse_event({down}, 0, 0, 0, [UIntPtr]::Zero); \
-                 [OmsDesktop.NativeMouse]::mouse_event({up}, 0, 0, 0, [UIntPtr]::Zero)"
-            )
-        }
-        GestureSpec::DoubleClick { button, .. } => {
-            let (down, up) = win32_button_flags(*button);
-            format!(
-                "{preamble} [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({sx}, {sy}); \
-                 for ($i = 0; $i -lt 2; $i++) {{ \
-                   [OmsDesktop.NativeMouse]::mouse_event({down}, 0, 0, 0, [UIntPtr]::Zero); \
-                   [OmsDesktop.NativeMouse]::mouse_event({up}, 0, 0, 0, [UIntPtr]::Zero) \
-                 }}"
-            )
-        }
-        GestureSpec::Drag { button, .. } => {
-            let end = mapped_end.unwrap_or(mapped_start);
-            let ex = end.native_pixel_x.round() as i32;
-            let ey = end.native_pixel_y.round() as i32;
-            let (down, up) = win32_button_flags(*button);
-            format!(
-                "{preamble} [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({sx}, {sy}); \
-                 [OmsDesktop.NativeMouse]::mouse_event({down}, 0, 0, 0, [UIntPtr]::Zero); \
-                 [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({ex}, {ey}); \
-                 [OmsDesktop.NativeMouse]::mouse_event({up}, 0, 0, 0, [UIntPtr]::Zero)"
-            )
-        }
-        GestureSpec::Scroll { delta_y, .. } => {
-            let wheel_delta = delta_y.saturating_mul(120);
-            format!(
-                "{preamble} [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({sx}, {sy}); \
-                 [OmsDesktop.NativeMouse]::mouse_event(0x0800, 0, 0, {wheel_delta}, [UIntPtr]::Zero)"
-            )
-        }
-    }
-}
-
-const fn win32_button_flags(button: MouseButton) -> (&'static str, &'static str) {
-    match button {
-        MouseButton::Left => ("0x0002", "0x0004"),
-        MouseButton::Right => ("0x0008", "0x0010"),
-        MouseButton::Middle => ("0x0020", "0x0040"),
-    }
-}
-
-fn decode_base64_png_stdout(stdout: &str) -> Result<Vec<u8>, DesktopError> {
-    let compact: String = stdout.chars().filter(|ch| !ch.is_whitespace()).collect();
-    if compact.is_empty() {
-        return Err(DesktopError::Backend(
-            "Windows screen capture produced empty base64 PNG stdout".to_owned(),
-        ));
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(compact)
-        .map_err(|err| {
-            DesktopError::Backend(format!("invalid base64 PNG from Windows capture: {err}"))
-        })
-}
-
-/// PowerShell `ConvertTo-Json` serializes single-element pipelines as a JSON object instead of an
-/// array; accept either an array or a single object seamlessly.
-fn parse_ps_array_or_single<T: for<'de> Deserialize<'de>>(
-    stdout: &str,
-) -> Result<Vec<T>, DesktopError> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() || trimmed == "null" {
-        return Ok(Vec::new());
-    }
-    if trimmed.starts_with('[') {
-        serde_json::from_str::<Vec<T>>(trimmed).map_err(|err| {
-            DesktopError::Backend(format!(
-                "failed to parse Windows PowerShell JSON array: {err}"
-            ))
-        })
-    } else {
-        serde_json::from_str::<T>(trimmed)
-            .map(|single| vec![single])
-            .map_err(|err| {
-                DesktopError::Backend(format!(
-                    "failed to parse Windows PowerShell JSON object: {err}"
-                ))
-            })
-    }
-}
-
-#[derive(Deserialize)]
-struct RawUiaNode {
-    #[serde(default)]
-    ax_ref: Option<String>,
-    role: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    value: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default)]
-    focused: bool,
-    #[serde(default)]
-    selected: Option<bool>,
-    #[serde(default)]
-    is_secure: bool,
-    #[serde(default)]
-    bounds: Option<AxBounds>,
-    #[serde(default)]
-    actions: Vec<String>,
-    #[serde(default)]
-    children: Vec<RawUiaNode>,
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-/// Parse bounded Windows `System.Windows.Automation` JSON into [`AxNode`] trees, enforcing
-/// `max_depth`, `max_nodes`, and password redaction (`CS-37`, `R19`).
-pub fn parse_windows_uia_json(
-    stdout: &str,
-    max_depth: usize,
-    max_nodes: usize,
-) -> Result<Vec<AxNode>, DesktopError> {
-    fn convert(
-        raw: RawUiaNode,
-        depth: usize,
-        max_depth: usize,
-        remaining: &mut usize,
-        next_id: &mut u64,
-    ) -> Option<AxNode> {
-        if depth > max_depth || *remaining == 0 {
-            return None;
-        }
-        *remaining = remaining.saturating_sub(1);
-        let id = *next_id;
-        *next_id = next_id.saturating_add(1);
-        let role = if raw.is_secure {
-            AxRole::PasswordText
-        } else {
-            map_uia_role(&raw.role)
-        };
-        let is_secure = raw.is_secure || role.is_password();
-        let safe_value = if is_secure { None } else { raw.value };
-
-        let mut children = Vec::new();
-        if depth < max_depth {
-            for child in raw.children {
-                if let Some(node) = convert(
-                    child,
-                    depth.saturating_add(1),
-                    max_depth,
-                    remaining,
-                    next_id,
-                ) {
-                    children.push(node);
-                }
-            }
-        }
-
-        Some(AxNode {
-            ax_ref: raw.ax_ref.unwrap_or_else(|| format!("uia-{id}")),
-            role,
-            native_role: raw.role,
-            title: raw.title,
-            value: safe_value,
-            description: raw.description,
-            enabled: raw.enabled,
-            focused: raw.focused,
-            selected: raw.selected,
-            is_secure,
-            bounds: raw.bounds,
-            actions: raw.actions,
-            children,
-        })
-    }
-
-    let raw_nodes = parse_ps_array_or_single::<RawUiaNode>(stdout)?;
-    let mut remaining = max_nodes;
-    let mut next_id = 1u64;
-    let mut roots = Vec::new();
-    for raw in raw_nodes {
-        if let Some(node) = convert(raw, 0, max_depth, &mut remaining, &mut next_id) {
-            roots.push(node);
-        }
-    }
-    Ok(roots)
-}
-
-fn map_uia_role(role: &str) -> AxRole {
-    let trimmed = role
-        .trim()
-        .strip_prefix("ControlType.")
-        .unwrap_or(role.trim());
-    match trimmed.to_ascii_lowercase().as_str() {
-        "window" => AxRole::Window,
-        "button" => AxRole::Button,
-        "checkbox" => AxRole::CheckBox,
-        "radiobutton" => AxRole::RadioButton,
-        "edit" => AxRole::TextField,
-        "document" => AxRole::TextArea,
-        "text" => AxRole::StaticText,
-        "hyperlink" => AxRole::Link,
-        "menubar" => AxRole::MenuBar,
-        "menu" => AxRole::Menu,
-        "menuitem" => AxRole::MenuItem,
-        "tabitem" | "tab" => AxRole::Tab,
-        "list" => AxRole::List,
-        "listitem" => AxRole::ListItem,
-        "table" | "datagrid" => AxRole::Table,
-        "dataitem" => AxRole::Cell,
-        "slider" => AxRole::Slider,
-        "combobox" => AxRole::ComboBox,
-        "toolbar" => AxRole::Toolbar,
-        "group" | "pane" => AxRole::Group,
-        other => AxRole::Custom(other.to_owned()),
-    }
-}
-
-fn parse_windows_menu_bar_json(stdout: &str) -> Result<MenuBarSnapshot, DesktopError> {
-    fn bound_items(
-        items: Vec<MenuBarItem>,
-        depth: usize,
-        remaining: &mut usize,
-        truncated: &mut bool,
-    ) -> Vec<MenuBarItem> {
-        if depth >= MAX_MENU_DEPTH {
-            if !items.is_empty() {
-                *truncated = true;
-            }
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for mut item in items {
-            if *remaining == 0 {
-                *truncated = true;
-                break;
-            }
-            *remaining = remaining.saturating_sub(1);
-            item.children =
-                bound_items(item.children, depth.saturating_add(1), remaining, truncated);
-            out.push(item);
-        }
-        out
-    }
-
-    let mut snapshot: MenuBarSnapshot = serde_json::from_str(stdout.trim()).map_err(|err| {
-        DesktopError::Backend(format!("failed to parse Windows menu bar JSON: {err}"))
-    })?;
-    let mut remaining = MAX_MENU_ITEMS;
-    let mut truncated = snapshot.truncated;
-    snapshot.items = bound_items(snapshot.items, 0, &mut remaining, &mut truncated);
-    snapshot.truncated = truncated;
-    Ok(snapshot)
 }
