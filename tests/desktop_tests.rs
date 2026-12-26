@@ -1422,6 +1422,9 @@ async fn read_only_call_chain_vs_mutating_act_capability_gating() {
     // 2. Execute through `DesktopTool` with ONLY `desktop-observe` capability!
     let tool = DesktopTool::new(VirtualLinuxDesktopBackend::standard_2560x1440());
     let observe_only_grants = vec![cap_handle(DESKTOP_OBSERVE_CAPABILITY_HANDLE)];
+    let chain_schema = &tool.descriptor().input_schema_json["properties"]["chain"];
+    assert_eq!(chain_schema["items"]["type"], "object");
+    assert!(chain_schema["items"]["properties"]["args"]["items"].is_object());
 
     let obs_out = tool
         .execute(

@@ -928,6 +928,11 @@ fn native_desktop_backend_detect_for_platform_dispatches_each_os_and_fails_close
     .expect("windows platform");
     assert_eq!(windows_ok.platform(), NativePlatform::Windows);
 
+    // Nothing listens for the Escape key, so the user must not be told that it stops the agent.
+    for backend in [&linux_ok, &macos_ok, &windows_ok] {
+        assert!(!backend.feature_caps().expect("feature caps").takeover);
+    }
+
     // Every platform fails closed when required utilities are missing
     for platform in [
         NativePlatform::Linux,

@@ -526,7 +526,7 @@ impl<B: DesktopBackend + 'static> Tool for DesktopTool<B> {
             .expect("static launch handle valid");
         ToolDescriptor {
             tool_id: DESKTOP_TOOL_ID.to_owned(),
-            description: "Unified pure-Rust computer-use tool with multimodal `ImageRef` screenshots, coordinate-safe `1280x896` capture, incremental `ax_delta`, Escape takeover fencing, secure-input freeze, app management, menu bar inspection, display-awake holds, and read/mutate capability gating."
+            description: "Unified pure-Rust computer-use tool with multimodal `ImageRef` screenshots, coordinate-safe `1280x896` capture, incremental `ax_delta`, secure-input freeze, app management, menu bar inspection, display-awake holds, and read/mutate capability gating."
                 .to_owned(),
             input_schema_json: desktop_input_schema(),
             scheduling_class: SchedulingClass::Exec,

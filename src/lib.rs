@@ -18,7 +18,8 @@
 //!   / `is_secure == true`) is focused or visible, or when the backend cannot tell.
 //! - **Physical Escape & User Takeover Fencing**: [`EscapeTakeoverGuard`] and
 //!   `trigger_user_takeover()` immediately fence out all mutating agent calls (`UserTakeoverActive`)
-//!   until explicitly acknowledged and released by a strictly newer owner epoch.
+//!   until explicitly acknowledged and released by a strictly newer owner epoch. Nothing here
+//!   listens to the keyboard yet: the guard needs an [`EscapeKeyMonitor`] of the host.
 //! - **Read vs Mutate vs App Launch Separation (`R13`)**: read-only observation (`desktop-observe`),
 //!   mutating input (`desktop-act`), and allowlisted app launch (`desktop-launch-app`) are strictly
 //!   gated by distinct capabilities.

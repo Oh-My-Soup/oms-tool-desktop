@@ -494,7 +494,20 @@ pub(super) fn desktop_input_schema() -> Value {
             "reason": { "type": "string" },
             "max_duration_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
             "hold_id": { "type": "string" },
-            "chain": { "type": "array" },
+            "chain": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "method": { "type": "string" },
+                        "args": {
+                            "type": "array",
+                            "items": { "anyOf": [{ "type": "string" }, { "type": "number" }] }
+                        }
+                    },
+                    "required": ["method"]
+                }
+            },
             "gesture": { "type": "object" },
             "chord": { "type": "string" },
             "text": { "type": "string" },

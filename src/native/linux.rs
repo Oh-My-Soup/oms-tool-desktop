@@ -658,7 +658,7 @@ impl<R: CommandRunner> DesktopBackend for LinuxNativeDesktopBackend<R> {
             input: true,
             ax: self.toolchain.ax_tool.is_some(),
             background_window_input: false,
-            takeover: true,
+            takeover: false,
             canvas: false,
             overlay: false,
             raw_window_feed: true,

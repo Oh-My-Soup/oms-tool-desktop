@@ -416,7 +416,7 @@ impl<R: CommandRunner> DesktopBackend for WindowsNativeDesktopBackend<R> {
             input: true,
             ax: true,
             background_window_input: false,
-            takeover: true,
+            takeover: false,
             canvas: false,
             overlay: false,
             raw_window_feed: true,

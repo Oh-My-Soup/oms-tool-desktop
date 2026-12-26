@@ -169,6 +169,8 @@ pub struct FeatureCaps {
     pub input: bool,
     pub ax: bool,
     pub background_window_input: bool,
+    /// Whether the user can stop the agent with the Escape key. No native backend can report `true`
+    /// before there is an [`EscapeKeyMonitor`](crate::EscapeKeyMonitor) that listens to the keyboard.
     pub takeover: bool,
     pub canvas: bool,
     pub overlay: bool,
