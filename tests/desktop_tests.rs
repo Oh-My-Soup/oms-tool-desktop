@@ -1,5 +1,5 @@
 //! Integration & security tests for `oms-tool-desktop`
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2 Ambient Authority Audit, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2 Ambient Authority Audit).
 
 #![forbid(unsafe_code)]
 
@@ -1422,6 +1422,9 @@ async fn read_only_call_chain_vs_mutating_act_capability_gating() {
     // 2. Execute through `DesktopTool` with ONLY `desktop-observe` capability!
     let tool = DesktopTool::new(VirtualLinuxDesktopBackend::standard_2560x1440());
     let observe_only_grants = vec![cap_handle(DESKTOP_OBSERVE_CAPABILITY_HANDLE)];
+    let chain_schema = &tool.descriptor().input_schema_json["properties"]["chain"];
+    assert_eq!(chain_schema["items"]["type"], "object");
+    assert!(chain_schema["items"]["properties"]["args"]["items"].is_object());
 
     let obs_out = tool
         .execute(
@@ -1976,4 +1979,185 @@ fn compaction_kernel_verified_dimension_fitting_and_overflow_free_coordinate_map
         four_three.model_pixel_to_native_pixel(four_three.model_width, 0),
         Err(DesktopError::InvalidCoordinate { .. })
     ));
+}
+
+#[test]
+fn act_press_and_ref_call_chains_fail_closed_during_secure_input_and_focused_password_text() {
+    let mut supervisor = DesktopSupervisor::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+
+    // Case 1: Focused PasswordText dialog freezes non-dry-run `act` press and `ref(...)` actions
+    // even when targeting an ordinary non-password button (`pwd-cancel` or `e3`).
+    supervisor.backend_mut().open_password_dialog("win-editor");
+
+    for target in ["pwd-cancel", "e3"] {
+        let err = supervisor
+            .act(
+                DesktopActRequest {
+                    window_id: "win-editor".to_owned(),
+                    target: target.to_owned(),
+                    type_text: None,
+                    set_value: None,
+                    dry_run: false,
+                    expect: None,
+                },
+                None,
+            )
+            .expect_err("act press must fail closed when PasswordText is focused");
+        assert!(
+            matches!(
+                err,
+                DesktopError::SecureInputBlocked { ref operation, .. } if operation == "act"
+            ),
+            "expected SecureInputBlocked(act) for target `{target}`, got {err:?}"
+        );
+    }
+
+    for (ax_ref, method) in [
+        ("pwd-cancel", "press"),
+        ("pwd-cancel", "click"),
+        ("pwd-cancel", "perform"),
+        ("e3", "press"),
+        ("missing-ref", "press"),
+    ] {
+        let err = supervisor
+            .execute_call_chain(
+                &[
+                    CallChainStep {
+                        method: "ref".to_owned(),
+                        args: vec![json!(ax_ref)],
+                    },
+                    CallChainStep {
+                        method: method.to_owned(),
+                        args: vec![],
+                    },
+                ],
+                None,
+            )
+            .expect_err("ref mutating call chain must fail closed when PasswordText is focused");
+        assert!(
+            matches!(
+                err,
+                DesktopError::SecureInputBlocked { ref operation, .. } if operation == "act"
+            ),
+            "expected SecureInputBlocked(act) for ref({ax_ref}).{method}(), got {err:?}"
+        );
+    }
+
+    // Read-only `dry_run` still resolves without mutating the backend.
+    let dry_run = supervisor
+        .act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "e3".to_owned(),
+                type_text: None,
+                set_value: None,
+                dry_run: true,
+                expect: None,
+            },
+            None,
+        )
+        .expect("dry_run act does not mutate input");
+    assert!(dry_run.dry_run);
+    assert_eq!(dry_run.resolved_ref, "e3");
+    assert!(
+        supervisor.backend().recorded_events().is_empty(),
+        "no AX press event may reach backend while PasswordText is focused"
+    );
+
+    // Case 2: OS-level secure_input_active freezes `act` press and `ref(...)` chains.
+    supervisor
+        .backend_mut()
+        .close_dialog("win-editor", "pwd-dlg", Some("e5"));
+    supervisor
+        .backend_mut()
+        .set_secure_input(true, Some("sudo"));
+
+    let err_os_act = supervisor
+        .act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "e3".to_owned(),
+                type_text: None,
+                set_value: None,
+                dry_run: false,
+                expect: None,
+            },
+            None,
+        )
+        .expect_err("act press must fail closed when OS secure_input_active is true");
+    assert!(matches!(
+        err_os_act,
+        DesktopError::SecureInputBlocked { ref operation, .. } if operation == "act"
+    ));
+
+    for (ax_ref, method) in [
+        ("e3", "press"),
+        ("e3", "click"),
+        ("e3", "perform"),
+        ("missing-ref", "press"),
+    ] {
+        let err_os_chain = supervisor
+            .execute_call_chain(
+                &[
+                    CallChainStep {
+                        method: "ref".to_owned(),
+                        args: vec![json!(ax_ref)],
+                    },
+                    CallChainStep {
+                        method: method.to_owned(),
+                        args: vec![],
+                    },
+                ],
+                None,
+            )
+            .expect_err("ref call chain must fail closed when OS secure_input_active is true");
+        assert!(
+            matches!(
+                err_os_chain,
+                DesktopError::SecureInputBlocked { ref operation, .. } if operation == "act"
+            ),
+            "expected SecureInputBlocked(act) for ref({ax_ref}).{method}(), got {err_os_chain:?}"
+        );
+    }
+
+    assert!(
+        supervisor.backend().recorded_events().is_empty(),
+        "no AX press event may reach backend during OS secure input"
+    );
+
+    // Clearing secure input restores both direct `act` press and `ref(...).press()`.
+    supervisor.backend_mut().set_secure_input(false, None);
+    let ok_act = supervisor
+        .act(
+            DesktopActRequest {
+                window_id: "win-editor".to_owned(),
+                target: "e3".to_owned(),
+                type_text: None,
+                set_value: None,
+                dry_run: false,
+                expect: None,
+            },
+            None,
+        )
+        .expect("act press succeeds once secure input clears");
+    assert_eq!(ok_act.resolved_ref, "e3");
+    assert_eq!(ok_act.performed_action, "press");
+
+    let ok_chain = supervisor
+        .execute_call_chain(
+            &[
+                CallChainStep {
+                    method: "ref".to_owned(),
+                    args: vec![json!("e3")],
+                },
+                CallChainStep {
+                    method: "press".to_owned(),
+                    args: vec![],
+                },
+            ],
+            None,
+        )
+        .expect("ref.press succeeds once secure input clears");
+    assert_eq!(ok_chain["resolved_ref"], "e3");
+    assert_eq!(ok_chain["performed_action"], "press");
 }

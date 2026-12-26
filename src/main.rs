@@ -1,5 +1,5 @@
 //! `oms-tool-desktop` — Standalone confined Protobuf stdio RPC server binary
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2).
 
 #![forbid(unsafe_code)]
 #![expect(

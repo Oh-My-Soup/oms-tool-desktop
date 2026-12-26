@@ -3,12 +3,23 @@
 //! windows, modal dialogs, `sudo`/polkit `PasswordText` prompts, and RGBA frame buffers)
 //! for headless CI and Linux servers without an active `$DISPLAY`.
 
-use std::collections::BTreeMap;
+mod fixtures;
 
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+use fixtures::build_standard_2560x1440_fixture;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    apps::{DesktopApp, LaunchAppRequest, LaunchedApp, MenuBarItem, MenuBarSnapshot},
     coords::DisplayMappedPoint,
+    display_awake::{DisplayAwakeConfig, DisplayAwakeHold, DisplayAwakeLease},
     keys::{GestureSpec, ParsedKeychord},
     supervisor::DesktopBackend,
     types::{
@@ -44,6 +55,10 @@ pub enum VirtualDesktopEvent {
         action: String,
         payload: Option<String>,
     },
+    LaunchApp {
+        app: String,
+        args: Vec<String>,
+    },
 }
 
 /// Deterministic in-memory Linux AT-SPI2 / compositor desktop simulator.
@@ -52,6 +67,11 @@ pub struct VirtualLinuxDesktopBackend {
     displays: Vec<DesktopDisplay>,
     windows: Vec<DesktopWindow>,
     ax_trees: BTreeMap<String, Vec<AxNode>>,
+    installed_apps: Vec<DesktopApp>,
+    menu_bars: BTreeMap<String, Vec<MenuBarItem>>,
+    active_display_holds: Arc<AtomicUsize>,
+    next_hold_seq: Arc<AtomicU64>,
+    next_pid: u32,
     secure_input_flag: bool,
     secure_input_holder: Option<String>,
     screen_state: ScreenState,
@@ -69,222 +89,27 @@ impl VirtualLinuxDesktopBackend {
     /// Standard `2560x1440` (`scale = 2.0` -> `1280x720` logical, `2560x1440` physical pixels)
     /// multi-window workspace containing a code editor (`win-editor`, focused) and terminal (`win-term`).
     pub fn standard_2560x1440() -> Self {
-        let primary_display = DesktopDisplay {
-            id: "eDP-1".to_owned(),
-            name: "Virtual Linux Primary 2560x1440".to_owned(),
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 720,
-            scale: 2.0,
-            pixel_x: 0,
-            pixel_y: 0,
-            pixel_width: 2560,
-            pixel_height: 1440,
-            is_primary: true,
-        };
-
-        let editor_win = DesktopWindow {
-            id: "win-editor".to_owned(),
-            title: "OMS Workspace - Code Editor".to_owned(),
-            app: "oms-editor".to_owned(),
-            pid: Some(4100),
-            x: 40,
-            y: 30,
-            width: 900,
-            height: 620,
-            focused: true,
-        };
-
-        let term_win = DesktopWindow {
-            id: "win-term".to_owned(),
-            title: "zsh — /home/oms".to_owned(),
-            app: "oms-terminal".to_owned(),
-            pid: Some(4200),
-            x: 320,
-            y: 120,
-            width: 840,
-            height: 520,
-            focused: false,
-        };
-
-        let editor_ax = AxNode {
-            ax_ref: "e1".to_owned(),
-            role: AxRole::Window,
-            native_role: "frame".to_owned(),
-            title: Some("OMS Workspace - Code Editor".to_owned()),
-            value: None,
-            description: None,
-            enabled: true,
-            focused: false,
-            selected: None,
-            is_secure: false,
-            bounds: Some(AxBounds {
-                x: 40.0,
-                y: 30.0,
-                width: 900.0,
-                height: 620.0,
-            }),
-            actions: Vec::new(),
-            children: vec![
-                AxNode {
-                    ax_ref: "e2".to_owned(),
-                    role: AxRole::Toolbar,
-                    native_role: "tool-bar".to_owned(),
-                    title: Some("Main Toolbar".to_owned()),
-                    value: None,
-                    description: None,
-                    enabled: true,
-                    focused: false,
-                    selected: None,
-                    is_secure: false,
-                    bounds: Some(AxBounds {
-                        x: 40.0,
-                        y: 30.0,
-                        width: 900.0,
-                        height: 40.0,
-                    }),
-                    actions: Vec::new(),
-                    children: vec![
-                        AxNode {
-                            ax_ref: "e3".to_owned(),
-                            role: AxRole::Button,
-                            native_role: "push-button".to_owned(),
-                            title: Some("Run Checks".to_owned()),
-                            value: None,
-                            description: Some("Execute workspace checks".to_owned()),
-                            enabled: true,
-                            focused: false,
-                            selected: None,
-                            is_secure: false,
-                            bounds: Some(AxBounds {
-                                x: 60.0,
-                                y: 36.0,
-                                width: 110.0,
-                                height: 28.0,
-                            }),
-                            actions: vec!["press".to_owned()],
-                            children: Vec::new(),
-                        },
-                        AxNode {
-                            ax_ref: "e4".to_owned(),
-                            role: AxRole::Button,
-                            native_role: "push-button".to_owned(),
-                            title: Some("Open Settings".to_owned()),
-                            value: None,
-                            description: None,
-                            enabled: true,
-                            focused: false,
-                            selected: None,
-                            is_secure: false,
-                            bounds: Some(AxBounds {
-                                x: 180.0,
-                                y: 36.0,
-                                width: 120.0,
-                                height: 28.0,
-                            }),
-                            actions: vec!["press".to_owned()],
-                            children: Vec::new(),
-                        },
-                    ],
-                },
-                AxNode {
-                    ax_ref: "e5".to_owned(),
-                    role: AxRole::TextField,
-                    native_role: "entry".to_owned(),
-                    title: Some("Search Query".to_owned()),
-                    value: Some("fn main".to_owned()),
-                    description: None,
-                    enabled: true,
-                    focused: true,
-                    selected: None,
-                    is_secure: false,
-                    bounds: Some(AxBounds {
-                        x: 60.0,
-                        y: 90.0,
-                        width: 400.0,
-                        height: 32.0,
-                    }),
-                    actions: vec!["focus".to_owned(), "set_value".to_owned()],
-                    children: Vec::new(),
-                },
-                AxNode {
-                    ax_ref: "e6".to_owned(),
-                    role: AxRole::StaticText,
-                    native_role: "label".to_owned(),
-                    title: Some("Status: Ready".to_owned()),
-                    value: Some("Ready".to_owned()),
-                    description: None,
-                    enabled: true,
-                    focused: false,
-                    selected: None,
-                    is_secure: false,
-                    bounds: Some(AxBounds {
-                        x: 60.0,
-                        y: 610.0,
-                        width: 300.0,
-                        height: 24.0,
-                    }),
-                    actions: Vec::new(),
-                    children: Vec::new(),
-                },
-            ],
-        };
-
-        let term_ax = AxNode {
-            ax_ref: "t1".to_owned(),
-            role: AxRole::Window,
-            native_role: "frame".to_owned(),
-            title: Some("zsh — /home/oms".to_owned()),
-            value: None,
-            description: None,
-            enabled: true,
-            focused: false,
-            selected: None,
-            is_secure: false,
-            bounds: Some(AxBounds {
-                x: 320.0,
-                y: 120.0,
-                width: 840.0,
-                height: 520.0,
-            }),
-            actions: Vec::new(),
-            children: vec![AxNode {
-                ax_ref: "t2".to_owned(),
-                role: AxRole::TextArea,
-                native_role: "terminal".to_owned(),
-                title: Some("Terminal Buffer".to_owned()),
-                value: Some("oms@linux:~$ ".to_owned()),
-                description: None,
-                enabled: true,
-                focused: false,
-                selected: None,
-                is_secure: false,
-                bounds: Some(AxBounds {
-                    x: 320.0,
-                    y: 150.0,
-                    width: 840.0,
-                    height: 490.0,
-                }),
-                actions: vec!["focus".to_owned()],
-                children: Vec::new(),
-            }],
-        };
-
-        let mut ax_trees = BTreeMap::new();
-        ax_trees.insert("win-editor".to_owned(), vec![editor_ax]);
-        ax_trees.insert("win-term".to_owned(), vec![term_ax]);
-
+        let fixture = build_standard_2560x1440_fixture();
         Self {
-            displays: vec![primary_display],
-            windows: vec![editor_win, term_win],
-            ax_trees,
+            displays: fixture.displays,
+            windows: fixture.windows,
+            ax_trees: fixture.ax_trees,
+            installed_apps: fixture.installed_apps,
+            menu_bars: fixture.menu_bars,
+            active_display_holds: Arc::new(AtomicUsize::new(0)),
+            next_hold_seq: Arc::new(AtomicU64::new(1)),
+            next_pid: 4300,
             secure_input_flag: false,
             secure_input_holder: None,
             screen_state: ScreenState::default(),
             events: Vec::new(),
             last_pointer_native: (1280, 720),
         }
+    }
+
+    /// Current number of live [`DisplayAwakeHold`] instances held against this virtual desktop.
+    pub fn active_display_awake_holds(&self) -> usize {
+        self.active_display_holds.load(Ordering::Acquire)
     }
 
     /// Borrow all recorded input/action events dispatched to this virtual desktop.
@@ -790,6 +615,111 @@ impl DesktopBackend for VirtualLinuxDesktopBackend {
             payload: payload.map(str::to_owned),
         });
         Ok(())
+    }
+
+    fn list_apps(&self) -> Result<Vec<DesktopApp>, DesktopError> {
+        Ok(self.installed_apps.clone())
+    }
+
+    fn launch_app(&mut self, request: &LaunchAppRequest) -> Result<LaunchedApp, DesktopError> {
+        request.validate()?;
+        let pid = self.next_pid;
+        self.next_pid = self.next_pid.saturating_add(1);
+        let resolved_id = if let Some(app) = self.installed_apps.iter_mut().find(|entry| {
+            entry.id.eq_ignore_ascii_case(&request.app)
+                || entry.name.eq_ignore_ascii_case(&request.app)
+        }) {
+            app.running = true;
+            app.pid = Some(pid);
+            app.id.clone()
+        } else {
+            self.installed_apps.push(DesktopApp {
+                id: request.app.clone(),
+                name: request.app.clone(),
+                executable: None,
+                running: true,
+                pid: Some(pid),
+            });
+            request.app.clone()
+        };
+        self.events.push(VirtualDesktopEvent::LaunchApp {
+            app: resolved_id.clone(),
+            args: request.args.clone(),
+        });
+        Ok(LaunchedApp {
+            app: request.app.clone(),
+            resolved_id,
+            pid: Some(pid),
+            backend: "virtual-linux".to_owned(),
+        })
+    }
+
+    fn inspect_menu_bar(&self, window_id: Option<&str>) -> Result<MenuBarSnapshot, DesktopError> {
+        let target = match window_id {
+            Some(wid) => self
+                .windows
+                .iter()
+                .find(|win| win.id == wid)
+                .ok_or_else(|| DesktopError::WindowNotFound {
+                    window_id: wid.to_owned(),
+                })?,
+            None => self
+                .windows
+                .iter()
+                .find(|win| win.focused)
+                .ok_or_else(|| DesktopError::Backend("no focused virtual window".to_owned()))?,
+        };
+        let items = self.menu_bars.get(&target.id).cloned().unwrap_or_default();
+        Ok(MenuBarSnapshot {
+            app: Some(target.app.clone()),
+            window_id: Some(target.id.clone()),
+            items,
+            truncated: false,
+        })
+    }
+
+    fn acquire_display_awake_hold(
+        &self,
+        config: &DisplayAwakeConfig,
+    ) -> Result<DisplayAwakeHold, DesktopError> {
+        config.validate()?;
+        let _prev =
+            self.active_display_holds
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    Some(count.saturating_add(1))
+                });
+        let seq = self.next_hold_seq.fetch_add(1, Ordering::Relaxed);
+        Ok(DisplayAwakeHold::new(
+            format!("virtual-hold-{seq}"),
+            "virtual-linux",
+            config,
+            Box::new(VirtualDisplayAwakeLease {
+                counter: Arc::clone(&self.active_display_holds),
+                active: AtomicBool::new(true),
+            }),
+        ))
+    }
+}
+
+struct VirtualDisplayAwakeLease {
+    counter: Arc<AtomicUsize>,
+    active: AtomicBool,
+}
+
+impl DisplayAwakeLease for VirtualDisplayAwakeLease {
+    fn release(&self) -> Result<(), DesktopError> {
+        if self.active.swap(false, Ordering::AcqRel) {
+            let _prev = self
+                .counter
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    Some(count.saturating_sub(1))
+                });
+        }
+        Ok(())
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 }
 
