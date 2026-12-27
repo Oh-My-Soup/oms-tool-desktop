@@ -1609,6 +1609,17 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
     assert!(!obs_out.is_error);
     assert_eq!(obs_out.details_json["screenshot"]["model_width"], 1280);
     assert_eq!(obs_out.details_json["screenshot"]["model_height"], 720);
+    assert_eq!(obs_out.artifacts.len(), 0);
+    assert!(
+        !obs_out
+            .content_blocks
+            .iter()
+            .any(|block| matches!(block, oms_contracts::ContentBlock::ImageRef { .. }))
+    );
+    let shot: DesktopScreenshot =
+        serde_json::from_value(obs_out.details_json["screenshot"].clone())
+            .expect("standalone screenshot remains inline");
+    shot.png_bytes().expect("inline PNG matches digest");
 
     // 2. Mutating `desktop_act` denied when caller only holds `desktop-observe`!
     let denied = client

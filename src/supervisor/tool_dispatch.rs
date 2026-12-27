@@ -1,6 +1,6 @@
 //! Tool input payload dispatch and multimodal `ImageRef` output assembly for desktop tools.
 
-use oms_contracts::{ContentBlock, ToolArtifact, ToolOutput};
+use oms_contracts::{ContentBlock, ToolOutput};
 use serde_json::{Value, json};
 
 use crate::{
@@ -8,6 +8,7 @@ use crate::{
     display_awake::{DEFAULT_DISPLAY_AWAKE_SECS, DisplayAwakeConfig},
     supervisor::{
         backend::DesktopBackend,
+        call_chain::map_serde_err,
         session::{DesktopActRequest, DesktopScreenshot, DesktopSupervisor},
         tool::{DesktopActionKind, DesktopToolInput},
     },
@@ -61,30 +62,22 @@ pub(super) fn execute_desktop_input<B: DesktopBackend>(
                 input.display_id.as_deref(),
                 input.allow_redacted_on_secure.unwrap_or(false),
             )?;
-            let mut blocks = vec![ContentBlock::Text {
-                text: format!(
-                    "Observed desktop ({}x{} -> {}x{}, windows={}, takeover={})",
-                    report.screenshot.native_width,
-                    report.screenshot.native_height,
-                    report.screenshot.model_width,
-                    report.screenshot.model_height,
-                    report.windows.len(),
-                    report.user_takeover_active
-                ),
-            }];
-            let mut artifacts = Vec::new();
-            append_screenshot_media(
+            let text = format!(
+                "Observed desktop ({}x{} -> {}x{}, windows={}, takeover={})",
+                report.screenshot.native_width,
+                report.screenshot.native_height,
+                report.screenshot.model_width,
+                report.screenshot.model_height,
+                report.windows.len(),
+                report.user_takeover_active
+            );
+            screenshot_output(
+                text,
+                serde_json::to_value(&report).map_err(map_serde_err)?,
                 &report.screenshot,
                 format!("desktop-observe-{}.png", report.screenshot.display_id),
-                &mut blocks,
-                &mut artifacts,
-            )?;
-            Ok(ToolOutput {
-                content_blocks: blocks,
-                details_json: serde_json::to_value(&report).unwrap_or(Value::Null),
-                is_error: false,
-                artifacts,
-            })
+                sup.has_image_blob_recorder(),
+            )
         }
         DesktopActionKind::CaptureRegion => {
             let region = input
@@ -99,35 +92,26 @@ pub(super) fn execute_desktop_input<B: DesktopBackend>(
                 region,
                 input.allow_redacted_on_secure.unwrap_or(false),
             )?;
-            let mut blocks = vec![ContentBlock::Text {
-                text: format!(
-                    "Captured region ({}, {}, {}x{}) -> {}x{} PNG ({} bytes, {})",
-                    region.x,
-                    region.y,
-                    region.width,
-                    region.height,
-                    captured.image_ref.width,
-                    captured.image_ref.height,
-                    captured.image_ref.byte_size,
-                    captured.image_ref.blob_ref
-                ),
-            }];
-            let mut artifacts = Vec::new();
-            append_screenshot_media(
+            let text = format!(
+                "Captured region ({}, {}, {}x{}) -> {}x{} PNG ({} bytes)",
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                captured.image_ref.width,
+                captured.image_ref.height,
+                captured.image_ref.byte_size
+            );
+            screenshot_output(
+                text,
+                serde_json::to_value(&captured).map_err(map_serde_err)?,
                 &captured.screenshot,
                 format!(
                     "desktop-region-{}-{}-{}x{}.png",
                     region.x, region.y, region.width, region.height
                 ),
-                &mut blocks,
-                &mut artifacts,
-            )?;
-            Ok(ToolOutput {
-                content_blocks: blocks,
-                details_json: serde_json::to_value(&captured).unwrap_or(Value::Null),
-                is_error: false,
-                artifacts,
-            })
+                sup.has_image_blob_recorder(),
+            )
         }
         DesktopActionKind::CaptureWindow => {
             let wid = input
@@ -138,29 +122,20 @@ pub(super) fn execute_desktop_input<B: DesktopBackend>(
                 })?;
             let captured =
                 sup.capture_window(wid, input.allow_redacted_on_secure.unwrap_or(false))?;
-            let mut blocks = vec![ContentBlock::Text {
-                text: format!(
-                    "Captured window `{}` ({}x{} PNG, {} bytes, {})",
-                    captured.window_id,
-                    captured.image_ref.width,
-                    captured.image_ref.height,
-                    captured.image_ref.byte_size,
-                    captured.image_ref.blob_ref
-                ),
-            }];
-            let mut artifacts = Vec::new();
-            append_screenshot_media(
+            let text = format!(
+                "Captured window `{}` ({}x{} PNG, {} bytes)",
+                captured.window_id,
+                captured.image_ref.width,
+                captured.image_ref.height,
+                captured.image_ref.byte_size
+            );
+            screenshot_output(
+                text,
+                serde_json::to_value(&captured).map_err(map_serde_err)?,
                 &captured.screenshot,
                 format!("desktop-window-{}.png", captured.window_id),
-                &mut blocks,
-                &mut artifacts,
-            )?;
-            Ok(ToolOutput {
-                content_blocks: blocks,
-                details_json: serde_json::to_value(&captured).unwrap_or(Value::Null),
-                is_error: false,
-                artifacts,
-            })
+                sup.has_image_blob_recorder(),
+            )
         }
         DesktopActionKind::ListApps => {
             let filter = AppListFilter {
@@ -305,23 +280,26 @@ pub(super) fn execute_desktop_input<B: DesktopBackend>(
                     message: "`call` requires `chain`".to_owned(),
                 })?;
             let val = sup.execute_call_chain(chain, input.owner_epoch)?;
-            let mut blocks = vec![ContentBlock::Text {
-                text: format!("Executed desktop call chain ({} step(s))", chain.len()),
-            }];
-            let mut artifacts = Vec::new();
-            if let Some(shot) = extract_screenshot_from_call_result(&val) {
-                append_screenshot_media(
-                    &shot,
-                    format!("desktop-call-{}.png", shot.display_id),
-                    &mut blocks,
-                    &mut artifacts,
-                )?;
+            let text = format!("Executed desktop call chain ({} step(s))", chain.len());
+            let shot = val.get("screenshot").unwrap_or(&val);
+            if shot.get("png_base64").is_some() {
+                let screenshot: DesktopScreenshot =
+                    serde_json::from_value(shot.clone()).map_err(|error| {
+                        DesktopError::Backend(format!("invalid call screenshot: {error}"))
+                    })?;
+                return screenshot_output(
+                    text,
+                    val,
+                    &screenshot,
+                    format!("desktop-call-{}.png", screenshot.display_id),
+                    sup.has_image_blob_recorder(),
+                );
             }
             Ok(ToolOutput {
-                content_blocks: blocks,
+                content_blocks: vec![ContentBlock::Text { text }],
                 details_json: val,
                 is_error: false,
-                artifacts,
+                artifacts: Vec::new(),
             })
         }
         DesktopActionKind::Gesture => {
@@ -432,31 +410,43 @@ pub(super) fn execute_desktop_input<B: DesktopBackend>(
     }
 }
 
-fn append_screenshot_media(
+fn screenshot_output(
+    text: String,
+    mut details_json: Value,
     screenshot: &DesktopScreenshot,
     artifact_name: String,
-    blocks: &mut Vec<ContentBlock>,
-    artifacts: &mut Vec<ToolArtifact>,
-) -> Result<(), DesktopError> {
-    if screenshot.redacted {
-        blocks.push(ContentBlock::Redacted {
-            reason: "secure input / password prompt active; screenshot pixels scrubbed".to_owned(),
-            digest: screenshot.content_digest().ok(),
-        });
-        return Ok(());
-    }
-    blocks.push(screenshot.to_content_block()?);
-    artifacts.push(screenshot.to_tool_artifact(artifact_name)?);
-    Ok(())
-}
+    has_recorder: bool,
+) -> Result<ToolOutput, DesktopError> {
+    let mut content_blocks = vec![ContentBlock::Text { text }];
+    let mut artifacts = Vec::new();
 
-fn extract_screenshot_from_call_result(value: &Value) -> Option<DesktopScreenshot> {
-    if let Ok(shot) = serde_json::from_value::<DesktopScreenshot>(value.clone()) {
-        return Some(shot);
+    if screenshot.redacted {
+        content_blocks.push(ContentBlock::Redacted {
+            reason: "secure input / password prompt active; screenshot pixels scrubbed".to_owned(),
+            digest: Some(screenshot.content_digest()?),
+        });
+    } else if has_recorder {
+        // Capture propagates recorder failures before dispatch can publish a reference.
+        content_blocks.push(screenshot.to_content_block()?);
+        artifacts.push(screenshot.to_tool_artifact(artifact_name)?);
+
+        // A bare screenshot chain returns the shot itself, not a report.
+        let shot = if let Some(nested) = details_json.get_mut("screenshot") {
+            nested
+        } else {
+            &mut details_json
+        };
+        if let Some(fields) = shot.as_object_mut() {
+            fields.remove("png_base64");
+        }
     }
-    value
-        .get("screenshot")
-        .and_then(|inner| serde_json::from_value::<DesktopScreenshot>(inner.clone()).ok())
+
+    Ok(ToolOutput {
+        content_blocks,
+        details_json,
+        is_error: false,
+        artifacts,
+    })
 }
 
 pub(super) fn desktop_input_schema() -> Value {
