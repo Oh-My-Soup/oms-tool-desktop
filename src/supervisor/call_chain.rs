@@ -283,6 +283,6 @@ fn extract_xy_args(args: &[Value]) -> Result<(f64, f64), DesktopError> {
     clippy::needless_pass_by_value,
     reason = "passed directly to map_err, which hands over the error by value"
 )]
-fn map_serde_err(error: serde_json::Error) -> DesktopError {
+pub(super) fn map_serde_err(error: serde_json::Error) -> DesktopError {
     DesktopError::Backend(format!("JSON serialization failed: {error}"))
 }

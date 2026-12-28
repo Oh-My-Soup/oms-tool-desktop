@@ -217,6 +217,51 @@ fn escape_takeover_guard_halts_concurrent_thread_loop_atomically() {
 }
 
 #[tokio::test]
+async fn call_screenshots_are_inline_only_without_a_recorder() {
+    let tool = DesktopTool::new(VirtualLinuxDesktopBackend::standard_2560x1440());
+    for recorded in [false, true] {
+        if recorded {
+            tool.supervisor()
+                .lock()
+                .expect("supervisor")
+                .set_image_blob_recorder(Some(Arc::new(|blob, _, bytes| {
+                    blob.verify_sha256_bytes(bytes).expect("recorded digest");
+                    Ok(())
+                })));
+        }
+
+        for method in ["screenshot", "observe"] {
+            let output = tool
+                .execute(
+                    make_invocation(
+                        1,
+                        DESKTOP_TOOL_ID,
+                        json!({"action": "call", "chain": [{"method": method}]}),
+                        cap_handles(&[DESKTOP_OBSERVE_CAPABILITY_HANDLE]),
+                    ),
+                    make_ctx(1),
+                )
+                .await
+                .expect("call");
+            let shot = output
+                .details_json
+                .get("screenshot")
+                .unwrap_or(&output.details_json);
+            assert!(shot["sha256_hex"].is_string());
+            assert_eq!(shot.get("png_base64").is_none(), recorded);
+            assert_eq!(output.artifacts.len(), usize::from(recorded));
+            assert_eq!(
+                output
+                    .content_blocks
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ImageRef { .. })),
+                recorded
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn fullscreen_region_and_window_screenshots_emit_verified_multimodal_image_refs() {
     type RecordedBlobList = Arc<Mutex<Vec<(BlobRef, String, Vec<u8>)>>>;
     let recorded_blobs: RecordedBlobList = Arc::new(Mutex::new(Vec::new()));
@@ -263,6 +308,11 @@ async fn fullscreen_region_and_window_screenshots_emit_verified_multimodal_image
     assert_eq!(obs_image_block.1, PNG_MEDIA_TYPE);
     assert_eq!(obs_out.artifacts.len(), 1);
     assert_eq!(obs_out.artifacts[0].blob_ref, obs_image_block.0);
+    assert!(
+        obs_out.details_json["screenshot"]
+            .get("png_base64")
+            .is_none()
+    );
 
     // 2. Region `capture_region` crops 400x300 logical region (800x600 physical @ 2x DPI) -> valid PNG ImageRef
     let reg_out = observe_tool
@@ -297,6 +347,11 @@ async fn fullscreen_region_and_window_screenshots_emit_verified_multimodal_image
         .expect("capture_region must emit ContentBlock::ImageRef");
     assert_eq!(reg_out.artifacts.len(), 1);
     assert_eq!(reg_out.artifacts[0].blob_ref, reg_blob);
+    assert!(
+        reg_out.details_json["screenshot"]
+            .get("png_base64")
+            .is_none()
+    );
     assert_eq!(reg_out.details_json["image_ref"]["width"], 800);
     assert_eq!(reg_out.details_json["image_ref"]["height"], 600);
 
@@ -330,6 +385,11 @@ async fn fullscreen_region_and_window_screenshots_emit_verified_multimodal_image
         .expect("capture_window must emit ContentBlock::ImageRef");
     assert_eq!(win_out.artifacts.len(), 1);
     assert_eq!(win_out.artifacts[0].blob_ref, win_blob);
+    assert!(
+        win_out.details_json["screenshot"]
+            .get("png_base64")
+            .is_none()
+    );
     let win_w = win_out.details_json["image_ref"]["width"].as_u64().unwrap();
     let win_h = win_out.details_json["image_ref"]["height"]
         .as_u64()

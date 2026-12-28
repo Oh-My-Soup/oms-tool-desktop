@@ -258,6 +258,10 @@ impl<B: DesktopBackend> DesktopSupervisor<B> {
         self.last_transform = Some(transform);
     }
 
+    pub(super) fn has_image_blob_recorder(&self) -> bool {
+        self.image_blob_recorder.is_some()
+    }
+
     pub(super) fn record_image_ref_blob(
         &self,
         image_ref: &ScreenshotImageRef,
